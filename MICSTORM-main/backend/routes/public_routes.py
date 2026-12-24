@@ -479,6 +479,7 @@ def verify_qr(token: str):
             "registrationStatus": 1,
             "paymentStatus": 1,
             "createdAt": 1,
+            "updatedAt": 1,
         },
     )
     if not reg:
@@ -515,6 +516,7 @@ def verify_qr(token: str):
                 "checkedIn": bool(attendance),
                 "checkedInAt": iso_utc(attendance.get("checkedInAt")) if attendance else None,
                 "registeredAt": iso_utc(reg.get("createdAt")),
+                "updatedAt": iso_utc(reg.get("updatedAt") or reg.get("createdAt")),
             },
         }
     )

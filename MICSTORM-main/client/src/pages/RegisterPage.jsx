@@ -213,8 +213,11 @@ export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentCo
 
       const result = await api.submitRegistration(formData);
 
-      // Pass confirmation payload in navigation state (never stored as primary DB)
-      navigate('/confirmation', {
+      const confirmUrl = result.registration?.verifyToken
+        ? `/confirmation?token=${encodeURIComponent(result.registration.verifyToken)}`
+        : '/confirmation';
+      // Pass confirmation payload in navigation state + token query so refreshes sync live from MongoDB
+      navigate(confirmUrl, {
         replace: true,
         state: { registration: result.registration, message: result.message },
       });

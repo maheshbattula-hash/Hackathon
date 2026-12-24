@@ -35,6 +35,7 @@ async function request(path, options = {}) {
     method: options.method || 'GET',
     headers,
     credentials: 'include',
+    cache: 'no-store',
     body:
       options.body instanceof FormData
         ? options.body
@@ -119,6 +120,10 @@ export const api = {
   resendEmail: (id) =>
     request(`/admin/registrations/${encodeURIComponent(id)}/resend-email`, {
       method: 'POST',
+      auth: true,
+    }),
+  lookupAttendance: (identifier) =>
+    request(`/admin/attendance/lookup?identifier=${encodeURIComponent(identifier)}`, {
       auth: true,
     }),
   checkInAttendance: (payload) =>

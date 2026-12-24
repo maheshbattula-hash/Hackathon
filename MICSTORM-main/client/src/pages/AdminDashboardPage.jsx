@@ -49,6 +49,7 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
     search: '',
     domain: '',
     paymentStatus: '',
+    registrationStatus: '',
     collegeCategory: '',
     page: 1,
   });
@@ -58,15 +59,25 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
   const [detailModal, setDetailModal] = useState(null);
   const [screenshotUrl, setScreenshotUrl] = useState('');
   const [rejectReason, setRejectReason] = useState('');
+  const [selectedRegStatus, setSelectedRegStatus] = useState('Pending Payment Verification');
   const [actionBusy, setActionBusy] = useState(false);
 
   // Check-in scanner
   const [checkInInput, setCheckInInput] = useState('');
   const [checkInResult, setCheckInResult] = useState(null);
   const [checkInBusy, setCheckInBusy] = useState(false);
+  const [lookupBusy, setLookupBusy] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
+  const [cameraStarting, setCameraStarting] = useState(false);
+  const [cameraError, setCameraError] = useState('');
+  const [cameraDevices, setCameraDevices] = useState([]);
+  const [selectedCameraId, setSelectedCameraId] = useState('');
   const videoRef = useRef(null);
   const streamRef = useRef(null);
+  const scanRafRef = useRef(null);
+  const scanCanvasRef = useRef(null);
+  const cameraStartingRef = useRef(false);
+  const cameraActiveRef = useRef(false);
 
   // Settings & Email logs
   const [settings, setSettings] = useState(null);
@@ -128,12 +139,23 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
     if (tab === 'emails') loadEmailLogs();
   }, [tab, loadRegistrations, loadSettings, loadEmailLogs, settings]);
 
-  // Clean up camera when leaving check-in tab
+  // Clean up camera stream and animation loop safely
   const stopCamera = useCallback(() => {
+    cameraActiveRef.current = false;
+    cameraStartingRef.current = false;
+    if (scanRafRef.current !== null) {
+      cancelAnimationFrame(scanRafRef.current);
+      scanRafRef.current = null;
+    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
+    if (videoRef.current) {
+      videoRef.current.pause();
+      videoRef.current.srcObject = null;
+    }
+    setCameraStarting(false);
     setCameraActive(false);
   }, []);
 
@@ -154,10 +176,16 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
 
   const openDetail = async (regId) => {
     try {
-      setScreenshotUrl('');
+      setScreenshotUrl((prev) => {
+        if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+        return '';
+      });
       setRejectReason('');
       const res = await api.getRegistrationDetail(regId);
       setDetailModal(res);
+      setSelectedRegStatus(
+        res.registration?.registrationStatus || 'Pending Payment Verification'
+      );
 
       // Load screenshot securely if stored in MongoDB
       const shot = res.payment?.screenshot;
@@ -180,21 +208,46 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
     setDetailModal(null);
   };
 
-  const handlePaymentAction = async (status) => {
-    if (!detailModal?.registration) return;
+  const handleStatusUpdate = async ({ status, registrationStatus, confirmMessage }) => {
+    const target = detailModal?.registration;
+    if (!target?._id) return;
+    if (confirmMessage && !window.confirm(confirmMessage)) return;
+
     setActionBusy(true);
     try {
-      const res = await api.updatePaymentStatus(detailModal.registration._id, {
-        status,
-        rejectionReason: status === 'Rejected' ? rejectReason : '',
-        notifyLeader: true,
-      });
-      showToast('success', res.message);
-      await openDetail(detailModal.registration._id);
-      loadRegistrations();
-      loadStats();
+      const payload = { notifyLeader: Boolean(status) };
+      if (status) {
+        payload.status = status;
+        payload.rejectionReason = status === 'Rejected' ? rejectReason : '';
+      }
+      if (registrationStatus) {
+        payload.registrationStatus = registrationStatus;
+      }
+
+      const res = await api.updatePaymentStatus(target._id, payload);
+      if (!res?.success || !res?.registration) {
+        throw new Error(res?.message || 'Status update was not confirmed by the server.');
+      }
+
+      // Sync detail modal directly from the persisted MongoDB document returned by the backend
+      setDetailModal((prev) =>
+        prev && prev.registration?._id === target._id
+          ? {
+              ...prev,
+              registration: res.registration,
+              payment: res.payment || prev.payment,
+            }
+          : prev
+      );
+      setSelectedRegStatus(
+        res.registration.registrationStatus || 'Pending Payment Verification'
+      );
+      if (status !== 'Rejected') setRejectReason('');
+
+      showToast('success', res.message || 'Status updated successfully.');
+      await Promise.all([loadRegistrations(), loadStats()]);
     } catch (err) {
-      showToast('error', err.message);
+      showToast('error', err.message || 'Failed to update status.');
     } finally {
       setActionBusy(false);
     }
@@ -219,19 +272,56 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
     }
   };
 
-  const handleCheckIn = async (identifierOverride, method = 'manual_admin') => {
-    const target = (identifierOverride || checkInInput).trim();
-    if (!target) return;
-    setCheckInBusy(true);
+  const handleLookupPass = async (identifierOverride, method = 'qr_scan') => {
+    const target = (identifierOverride ?? checkInInput).trim();
+    if (!target) {
+      setCheckInResult({
+        ok: false,
+        mode: 'error',
+        message: 'Enter a Registration ID or scan a QR code first.',
+      });
+      return;
+    }
+    setLookupBusy(true);
     setCheckInResult(null);
     try {
+      const res = await api.lookupAttendance(target);
+      setCheckInResult({
+        ok: true,
+        mode: 'lookup',
+        method,
+        rawIdentifier: target,
+        message: res.message,
+        registration: res.registration,
+        attendance: res.attendance || null,
+      });
+    } catch (err) {
+      setCheckInResult({
+        ok: false,
+        mode: 'error',
+        code: err.code,
+        message: err.message || 'No matching registration found.',
+        registration: null,
+        attendance: null,
+      });
+    } finally {
+      setLookupBusy(false);
+    }
+  };
+
+  const handleCheckIn = async (identifierOverride, method = 'manual_admin') => {
+    const target = (identifierOverride ?? checkInInput).trim();
+    if (!target) return;
+    setCheckInBusy(true);
+    try {
       const res = await api.checkInAttendance({ identifier: target, method });
-      setCheckInResult({ ok: true, ...res });
+      setCheckInResult({ ok: true, mode: 'checked_in', ...res });
       setCheckInInput('');
       loadStats();
     } catch (err) {
       setCheckInResult({
         ok: false,
+        mode: 'error',
         code: err.code,
         message: err.message,
         registration: err.data?.registration || null,
@@ -244,64 +334,251 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
 
   const handleQrImageUpload = async (e) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    const objectUrl = URL.createObjectURL(file);
     const img = new Image();
     img.onload = () => {
-      const canvas = document.createElement('canvas');
-      canvas.width = img.width;
-      canvas.height = img.height;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(img, 0, 0);
-      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const decoded = jsQR(imageData.data, imageData.width, imageData.height);
-      if (decoded?.data) {
-        setCheckInInput(decoded.data);
-        handleCheckIn(decoded.data, 'qr_scan');
-      } else {
-        setCheckInResult({
-          ok: false,
-          message: 'Could not detect a valid QR code in the uploaded image.',
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0);
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const decoded = jsQR(imageData.data, imageData.width, imageData.height, {
+          inversionAttempts: 'attemptBoth',
         });
+        if (decoded?.data) {
+          setCheckInInput(decoded.data);
+          handleLookupPass(decoded.data, 'qr_scan');
+        } else {
+          setCheckInResult({
+            ok: false,
+            mode: 'error',
+            message: 'Could not detect a valid QR code in the uploaded image.',
+          });
+        }
+      } finally {
+        URL.revokeObjectURL(objectUrl);
       }
-      URL.revokeObjectURL(img.src);
     };
-    img.src = URL.createObjectURL(file);
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      setCheckInResult({
+        ok: false,
+        mode: 'error',
+        message: 'Unable to read the uploaded image file.',
+      });
+    };
+    img.src = objectUrl;
   };
 
-  const startCamera = async () => {
+  const describeCameraError = (err) => {
+    const name = err?.name || '';
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      return 'Camera permission denied. Allow camera access in your browser site settings and try again.';
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      return 'No camera device was found on this device. Use QR image upload or enter the Registration ID manually.';
+    }
+    if (name === 'NotReadableError' || name === 'TrackStartError') {
+      return 'Camera is already in use by another application or browser tab. Close other apps using the camera and retry.';
+    }
+    if (name === 'OverconstrainedError' || name === 'ConstraintNotSatisfiedError') {
+      return 'The selected camera is not available with the requested settings. Try choosing another camera.';
+    }
+    if (name === 'SecurityError') {
+      return 'Camera access requires a secure HTTPS connection (or localhost).';
+    }
+    return err?.message || 'Unable to start camera preview. Use QR image upload or manual input.';
+  };
+
+  const refreshCameraDevices = useCallback(async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment' },
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const videoInputs = devices.filter((d) => d.kind === 'videoinput');
+      setCameraDevices(videoInputs);
+      setSelectedCameraId((prev) => {
+        if (prev && videoInputs.some((d) => d.deviceId === prev)) return prev;
+        const rear = videoInputs.find((d) => /back|rear|environment/i.test(d.label));
+        return rear?.deviceId || videoInputs[0]?.deviceId || '';
       });
-      streamRef.current = stream;
-      setCameraActive(true);
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
-      }
-      const scanFrame = () => {
-        if (!streamRef.current || !videoRef.current) return;
-        const video = videoRef.current;
-        if (video.readyState === video.HAVE_ENOUGH_DATA) {
-          const canvas = document.createElement('canvas');
+    } catch {
+      // ignore enumeration failures
+    }
+  }, []);
+
+  const startScanLoop = useCallback(() => {
+    if (scanRafRef.current !== null) {
+      cancelAnimationFrame(scanRafRef.current);
+      scanRafRef.current = null;
+    }
+
+    const tick = () => {
+      if (!cameraActiveRef.current || !streamRef.current) return;
+      const video = videoRef.current;
+      if (video && video.readyState >= video.HAVE_CURRENT_DATA && video.videoWidth > 0 && video.videoHeight > 0) {
+        if (!scanCanvasRef.current) {
+          scanCanvasRef.current = document.createElement('canvas');
+        }
+        const canvas = scanCanvasRef.current;
+        if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
           canvas.width = video.videoWidth;
           canvas.height = video.videoHeight;
-          const ctx = canvas.getContext('2d');
+        }
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (ctx) {
           ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
           const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-          const decoded = jsQR(imageData.data, imageData.width, imageData.height);
+          const decoded = jsQR(imageData.data, imageData.width, imageData.height, {
+            inversionAttempts: 'dontInvert',
+          });
           if (decoded?.data) {
             stopCamera();
             setCheckInInput(decoded.data);
-            handleCheckIn(decoded.data, 'qr_scan');
+            handleLookupPass(decoded.data, 'qr_scan');
             return;
           }
         }
-        requestAnimationFrame(scanFrame);
-      };
-      requestAnimationFrame(scanFrame);
-    } catch {
-      showToast('error', 'Camera access denied or unavailable. Use QR image upload or manual input.');
+      }
+      scanRafRef.current = requestAnimationFrame(tick);
+    };
+
+    scanRafRef.current = requestAnimationFrame(tick);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stopCamera]);
+
+  const startCamera = useCallback(
+    async (deviceIdOverride) => {
+      if (cameraStartingRef.current) return;
+
+      setCameraError('');
+      if (!window.isSecureContext) {
+        const msg =
+          'Camera access requires HTTPS (or localhost). Open this page over HTTPS to use the live scanner.';
+        setCameraError(msg);
+        showToast('error', msg);
+        return;
+      }
+      if (!navigator.mediaDevices?.getUserMedia) {
+        const msg =
+          'This browser does not support camera access. Use QR image upload or manual Registration ID lookup.';
+        setCameraError(msg);
+        showToast('error', msg);
+        return;
+      }
+
+      // Always stop any previous stream before opening a new one
+      stopCamera();
+      cameraStartingRef.current = true;
+      setCameraStarting(true);
+
+      const targetDeviceId =
+        typeof deviceIdOverride === 'string' ? deviceIdOverride : selectedCameraId;
+
+      try {
+        let stream;
+        if (targetDeviceId) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: { deviceId: { exact: targetDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } },
+              audio: false,
+            });
+          } catch (err) {
+            if (err?.name === 'OverconstrainedError' || err?.name === 'NotFoundError') {
+              stream = await navigator.mediaDevices.getUserMedia({
+                video: { facingMode: { ideal: 'environment' } },
+                audio: false,
+              });
+            } else {
+              throw err;
+            }
+          }
+        } else {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+              audio: false,
+            });
+          } catch (err) {
+            if (err?.name === 'OverconstrainedError' || err?.name === 'ConstraintNotSatisfiedError') {
+              stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        // Guard if user switched tabs or clicked Stop while waiting for permission prompt
+        if (!cameraStartingRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+
+        streamRef.current = stream;
+        const activeTrack = stream.getVideoTracks()[0];
+        const trackDeviceId = activeTrack?.getSettings?.().deviceId;
+        if (trackDeviceId) setSelectedCameraId(trackDeviceId);
+
+        const video = videoRef.current;
+        if (!video) {
+          throw new Error('Camera preview element is not ready. Please try again.');
+        }
+
+        video.srcObject = stream;
+        video.setAttribute('playsinline', 'true');
+        video.muted = true;
+
+        await new Promise((resolve, reject) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            video.onloadedmetadata = null;
+            video.onerror = null;
+            resolve();
+          };
+          const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            video.onloadedmetadata = null;
+            video.onerror = null;
+            reject(err);
+          };
+          if (video.readyState >= video.HAVE_METADATA) {
+            finish();
+          } else {
+            video.onloadedmetadata = finish;
+            setTimeout(finish, 1500);
+          }
+          video.onerror = () => fail(new Error('Failed to initialize video stream.'));
+        });
+
+        await video.play();
+
+        cameraActiveRef.current = true;
+        cameraStartingRef.current = false;
+        setCameraStarting(false);
+        setCameraActive(true);
+        await refreshCameraDevices();
+        startScanLoop();
+      } catch (err) {
+        stopCamera();
+        const msg = describeCameraError(err);
+        setCameraError(msg);
+        showToast('error', msg);
+      }
+    },
+    [selectedCameraId, stopCamera, showToast, refreshCameraDevices, startScanLoop]
+  );
+
+  const handleCameraChange = async (e) => {
+    const newId = e.target.value;
+    setSelectedCameraId(newId);
+    if (cameraActive) {
+      await startCamera(newId);
     }
   };
 
@@ -530,7 +807,7 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
           <div className="space-y-5">
             <div className="cyber-card p-5">
               <div className="grid gap-3 md:grid-cols-12">
-                <div className="relative md:col-span-4">
+                <div className="relative md:col-span-3">
                   <Search className="absolute left-3 top-3.5 h-4 w-4 text-slate-500" />
                   <input
                     className="cyber-input !pl-9"
@@ -563,14 +840,26 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                 </select>
                 <select
                   className="cyber-input md:col-span-2"
+                  value={filters.registrationStatus}
+                  onChange={(e) =>
+                    setFilters((p) => ({ ...p, registrationStatus: e.target.value, page: 1 }))
+                  }
+                >
+                  <option value="" className="bg-navy-950">All Reg Status</option>
+                  <option value="Pending Payment Verification" className="bg-navy-950">Pending Verification</option>
+                  <option value="Confirmed" className="bg-navy-950">Confirmed</option>
+                  <option value="Rejected" className="bg-navy-950">Rejected</option>
+                </select>
+                <select
+                  className="cyber-input md:col-span-1"
                   value={filters.collegeCategory}
                   onChange={(e) =>
                     setFilters((p) => ({ ...p, collegeCategory: e.target.value, page: 1 }))
                   }
                 >
-                  <option value="" className="bg-navy-950">All Colleges</option>
-                  <option value="MIC College" className="bg-navy-950">MIC College</option>
-                  <option value="Other College" className="bg-navy-950">Other College</option>
+                  <option value="" className="bg-navy-950">All</option>
+                  <option value="MIC College" className="bg-navy-950">MIC</option>
+                  <option value="Other College" className="bg-navy-950">Other</option>
                 </select>
                 <div className="flex gap-2 md:col-span-2">
                   <button
@@ -603,7 +892,7 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                       <th className="px-4 py-3.5">Domain</th>
                       <th className="px-4 py-3.5">Size / Fee</th>
                       <th className="px-4 py-3.5">Txn ID</th>
-                      <th className="px-4 py-3.5">Payment</th>
+                      <th className="px-4 py-3.5">Payment / Reg Status</th>
                       <th className="px-4 py-3.5">Email</th>
                       <th className="px-4 py-3.5">Check-In</th>
                       <th className="px-4 py-3.5 text-right">Actions</th>
@@ -643,9 +932,14 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                             {r.transactionId}
                           </td>
                           <td className="px-4 py-3">
-                            <span className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeClass(r.paymentStatus)}`}>
-                              {r.paymentStatus}
-                            </span>
+                            <div className="flex flex-col items-start gap-1">
+                              <span className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeClass(r.paymentStatus)}`}>
+                                Pay: {r.paymentStatus}
+                              </span>
+                              <span className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeClass(r.registrationStatus)}`}>
+                                Reg: {r.registrationStatus}
+                              </span>
+                            </div>
                           </td>
                           <td className="px-4 py-3">
                             <span className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-bold ${badgeClass(r.emailDeliveryStatus?.organizer?.status)}`}>
@@ -714,17 +1008,18 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                   QR Verification &amp; Attendance
                 </h2>
                 <p className="mt-1 text-xs text-slate-400">
-                  Scan a participant pass using camera, upload a QR image, or enter a Registration
-                  ID manually. Duplicate check-ins are blocked automatically.
+                  Scan a participant pass using your camera, upload a QR image, or enter a
+                  Registration ID. Scanning verifies eligibility first without automatically marking
+                  check-in.
                 </p>
               </div>
 
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  handleCheckIn(checkInInput, 'manual_admin');
+                  handleLookupPass(checkInInput, 'manual_admin');
                 }}
-                className="flex gap-2"
+                className="flex flex-col gap-2 sm:flex-row"
               >
                 <input
                   className="cyber-input font-mono"
@@ -732,19 +1027,33 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                   value={checkInInput}
                   onChange={(e) => setCheckInInput(e.target.value)}
                 />
-                <button type="submit" disabled={checkInBusy} className="btn-accent shrink-0">
-                  {checkInBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Check In'}
+                <button
+                  type="submit"
+                  disabled={lookupBusy || checkInBusy}
+                  className="btn-accent shrink-0 !text-xs"
+                >
+                  {lookupBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Verify Pass'}
                 </button>
               </form>
 
-              <div className="flex flex-wrap gap-3">
-                {!cameraActive ? (
-                  <button type="button" onClick={startCamera} className="btn-primary !text-xs">
+              <div className="flex flex-wrap items-center gap-3">
+                {!cameraActive && !cameraStarting ? (
+                  <button
+                    type="button"
+                    onClick={() => startCamera()}
+                    className="btn-primary !text-xs"
+                  >
                     <ScanLine className="h-4 w-4" /> Start Camera Scanner
                   </button>
                 ) : (
                   <button type="button" onClick={stopCamera} className="btn-ghost !text-xs">
-                    Stop Camera
+                    {cameraStarting ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" /> Cancel Camera
+                      </>
+                    ) : (
+                      'Stop Camera'
+                    )}
                   </button>
                 )}
 
@@ -759,53 +1068,199 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                 </label>
               </div>
 
-              {cameraActive && (
-                <div className="overflow-hidden rounded-xl border border-electric-400/40 bg-black">
-                  <video ref={videoRef} className="w-full max-h-72 object-cover" playsInline muted />
+              {cameraDevices.length > 1 && (
+                <div>
+                  <label className="cyber-label">Select Camera</label>
+                  <select
+                    className="cyber-input !py-2 !text-xs"
+                    value={selectedCameraId}
+                    onChange={handleCameraChange}
+                  >
+                    {cameraDevices.map((dev, idx) => (
+                      <option key={dev.deviceId || idx} value={dev.deviceId} className="bg-navy-950">
+                        {dev.label || `Camera ${idx + 1}`}
+                      </option>
+                    ))}
+                  </select>
                 </div>
+              )}
+
+              {cameraError && (
+                <div className="flex items-start gap-2 rounded-xl border border-red-500/40 bg-red-950/40 p-3 text-xs text-red-200">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+                  <span>{cameraError}</span>
+                </div>
+              )}
+
+              {/* Always keep <video> mounted on the Check-In tab so srcObject attaches immediately */}
+              <div
+                className={`relative overflow-hidden rounded-xl border border-electric-400/40 bg-black ${
+                  cameraActive || cameraStarting ? 'block' : 'hidden'
+                }`}
+              >
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className="aspect-[4/3] w-full bg-black object-cover sm:aspect-video"
+                />
+                {cameraStarting && (
+                  <div className="absolute inset-0 flex flex-col items-center justify-center bg-navy-950/80 text-xs text-electric-300">
+                    <Loader2 className="h-6 w-6 animate-spin" />
+                    <span className="mt-2">Requesting camera preview…</span>
+                  </div>
+                )}
+                {cameraActive && (
+                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                    <div className="h-44 w-44 rounded-2xl border-2 border-electric-400/80 shadow-[0_0_0_9999px_rgba(2,5,19,0.35)] sm:h-52 sm:w-52" />
+                  </div>
+                )}
+              </div>
+              {cameraActive && (
+                <p className="text-[11px] text-electric-300">
+                  Point the camera at the participant&apos;s QR pass. Detection happens automatically.
+                </p>
               )}
             </div>
 
             <div className="cyber-card p-6">
-              <h3 className="font-heading text-base font-bold text-white">Check-In Status</h3>
+              <h3 className="font-heading text-base font-bold text-white">
+                Verification &amp; Check-In Status
+              </h3>
               {!checkInResult ? (
                 <div className="mt-8 text-center text-sm text-slate-500">
                   <QrCode className="mx-auto h-12 w-12 opacity-40" />
-                  <p className="mt-3">Scan or enter a participant pass to verify attendance.</p>
+                  <p className="mt-3">Scan or enter a participant pass to verify details.</p>
                 </div>
               ) : (
                 <div
                   className={`mt-4 rounded-xl border p-5 ${
-                    checkInResult.ok
+                    checkInResult.mode === 'checked_in'
                       ? 'border-emerald-400/40 bg-emerald-950/30'
-                      : 'border-red-400/40 bg-red-950/30'
+                      : checkInResult.mode === 'lookup' &&
+                          checkInResult.registration?.eligibilityStatus === 'eligible'
+                        ? 'border-emerald-400/40 bg-emerald-950/25'
+                        : checkInResult.mode === 'lookup' &&
+                            checkInResult.registration?.eligibilityStatus === 'pending_verification'
+                          ? 'border-storm-amber/40 bg-storm-orange/15'
+                          : 'border-red-400/40 bg-red-950/30'
                   }`}
                 >
                   <div className="flex items-start gap-3">
-                    {checkInResult.ok ? (
+                    {checkInResult.mode === 'checked_in' ||
+                    (checkInResult.mode === 'lookup' &&
+                      checkInResult.registration?.eligibilityStatus === 'eligible') ? (
                       <CheckCircle2 className="mt-0.5 h-6 w-6 shrink-0 text-emerald-400" />
+                    ) : checkInResult.mode === 'lookup' &&
+                      checkInResult.registration?.eligibilityStatus === 'pending_verification' ? (
+                      <Clock className="mt-0.5 h-6 w-6 shrink-0 text-storm-yellow" />
                     ) : (
                       <XCircle className="mt-0.5 h-6 w-6 shrink-0 text-red-400" />
                     )}
                     <div>
                       <div className="font-heading text-base font-bold text-white">
-                        {checkInResult.ok ? 'Check-In Approved' : 'Check-In Blocked'}
+                        {checkInResult.mode === 'checked_in'
+                          ? 'Check-In Approved'
+                          : checkInResult.mode === 'lookup'
+                            ? checkInResult.registration?.eligibilityStatus === 'eligible'
+                              ? 'Pass Valid — Eligible for Check-In'
+                              : checkInResult.registration?.eligibilityStatus === 'pending_verification'
+                                ? 'Pass Found — Payment Pending'
+                                : checkInResult.registration?.eligibilityStatus === 'already_checked_in'
+                                  ? 'Already Checked In'
+                                  : 'Check-In Blocked'
+                            : 'Check-In Blocked'}
                       </div>
                       <p className="mt-1 text-xs text-slate-200">{checkInResult.message}</p>
                     </div>
                   </div>
                   {checkInResult.registration && (
                     <div className="mt-4 space-y-1.5 border-t border-white/10 pt-3 text-xs text-slate-200">
-                      <div>ID: <strong className="font-mono text-storm-yellow">{checkInResult.registration.registrationId}</strong></div>
+                      <div>
+                        ID:{' '}
+                        <strong className="font-mono text-storm-yellow">
+                          {checkInResult.registration.registrationId}
+                        </strong>
+                      </div>
                       <div>Team: <strong>{checkInResult.registration.teamName}</strong></div>
                       <div>Domain: <strong>{checkInResult.registration.domain}</strong></div>
-                      <div>Leader: <strong>{checkInResult.registration.teamLeaderName}</strong></div>
+                      <div>
+                        Leader: <strong>{checkInResult.registration.teamLeaderName}</strong>
+                        {checkInResult.registration.teamLeaderEmail && (
+                          <span className="text-slate-400">
+                            {' '}({checkInResult.registration.teamLeaderEmail})
+                          </span>
+                        )}
+                      </div>
                       {checkInResult.registration.secondMemberName && (
-                        <div>2nd Member: <strong>{checkInResult.registration.secondMemberName}</strong></div>
+                        <div>
+                          2nd Member: <strong>{checkInResult.registration.secondMemberName}</strong>
+                          {checkInResult.registration.secondMemberEmail && (
+                            <span className="text-slate-400">
+                              {' '}({checkInResult.registration.secondMemberEmail})
+                            </span>
+                          )}
+                        </div>
                       )}
-                      <div>Payment: <strong>{checkInResult.registration.paymentStatus}</strong></div>
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        <span
+                          className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeClass(checkInResult.registration.paymentStatus)}`}
+                        >
+                          Pay: {checkInResult.registration.paymentStatus}
+                        </span>
+                        {checkInResult.registration.registrationStatus && (
+                          <span
+                            className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeClass(checkInResult.registration.registrationStatus)}`}
+                          >
+                            Reg: {checkInResult.registration.registrationStatus}
+                          </span>
+                        )}
+                      </div>
+                      {checkInResult.attendance?.checkedInAt && (
+                        <div className="text-[11px] text-slate-400">
+                          Checked in at:{' '}
+                          {new Date(checkInResult.attendance.checkedInAt).toLocaleString('en-IN')}
+                        </div>
+                      )}
                     </div>
                   )}
+
+                  {checkInResult.mode === 'lookup' &&
+                    checkInResult.registration?.eligible &&
+                    !checkInResult.registration?.checkedIn && (
+                      <div className="mt-4 flex flex-wrap gap-2 border-t border-white/10 pt-3">
+                        <button
+                          type="button"
+                          disabled={checkInBusy}
+                          onClick={() =>
+                            handleCheckIn(
+                              checkInResult.rawIdentifier ||
+                                checkInResult.registration.registrationId,
+                              checkInResult.method || 'qr_scan'
+                            )
+                          }
+                          className="btn-accent !px-4 !py-2 !text-xs"
+                        >
+                          {checkInBusy ? (
+                            <>
+                              <Loader2 className="h-4 w-4 animate-spin" /> Checking In…
+                            </>
+                          ) : (
+                            <>
+                              <CheckCircle2 className="h-4 w-4" /> Confirm Check-In
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCheckInResult(null)}
+                          className="btn-ghost !px-3 !py-2 !text-xs"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    )}
                 </div>
               )}
             </div>
@@ -1101,11 +1556,30 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                 )}
 
                 <div className="rounded-xl border border-electric-500/25 bg-navy-950/80 p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold uppercase tracking-wider text-electric-300">Payment Verification</span>
-                    <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeClass(detailModal.registration.paymentStatus)}`}>
-                      {detailModal.registration.paymentStatus}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold uppercase tracking-wider text-electric-300">
+                      Payment &amp; Registration Status
                     </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeClass(detailModal.registration.paymentStatus)}`}>
+                        Pay: {detailModal.registration.paymentStatus}
+                      </span>
+                      <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeClass(detailModal.registration.registrationStatus)}`}>
+                        Reg: {detailModal.registration.registrationStatus}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-white/10 bg-navy-900/70 px-3 py-2 text-[11px] text-slate-300">
+                    Updating:{' '}
+                    <strong className="font-mono text-storm-yellow">
+                      {detailModal.registration.registrationId}
+                    </strong>{' '}
+                    — <strong className="text-white">{detailModal.registration.teamName}</strong>
+                    {detailModal.registration.updatedAt && (
+                      <div className="mt-0.5 text-slate-500">
+                        Last saved: {new Date(detailModal.registration.updatedAt).toLocaleString('en-IN')}
+                      </div>
+                    )}
                   </div>
                   <div>Transaction ID: <strong className="font-mono text-white">{detailModal.registration.transactionId}</strong></div>
                   {detailModal.payment?.providerResponseSummary && (
@@ -1122,18 +1596,41 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                     <button
                       type="button"
                       disabled={actionBusy}
-                      onClick={() => handlePaymentAction('Verified')}
+                      onClick={() => handleStatusUpdate({ status: 'Verified' })}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 font-bold text-navy-950 hover:bg-emerald-400 disabled:opacity-50"
                     >
-                      <CheckCircle2 className="h-3.5 w-3.5" /> Verify Payment
+                      {actionBusy ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                      )}{' '}
+                      Verify Payment
                     </button>
                     <button
                       type="button"
                       disabled={actionBusy}
-                      onClick={() => handlePaymentAction('Rejected')}
+                      onClick={() =>
+                        handleStatusUpdate({
+                          status: 'Rejected',
+                          confirmMessage: `Reject payment and registration for ${detailModal.registration.teamName} (${detailModal.registration.registrationId})?`,
+                        })
+                      }
                       className="inline-flex items-center gap-1.5 rounded-lg bg-red-500 px-3 py-2 font-bold text-white hover:bg-red-400 disabled:opacity-50"
                     >
                       <XCircle className="h-3.5 w-3.5" /> Reject Payment
+                    </button>
+                    <button
+                      type="button"
+                      disabled={actionBusy}
+                      onClick={() =>
+                        handleStatusUpdate({
+                          status: 'Pending Verification',
+                          confirmMessage: `Set payment back to Pending Verification for ${detailModal.registration.teamName} (${detailModal.registration.registrationId})?`,
+                        })
+                      }
+                      className="btn-ghost !px-3 !py-2 !text-xs"
+                    >
+                      <Clock className="h-3.5 w-3.5" /> Set Pending
                     </button>
                     <button
                       type="button"
@@ -1143,6 +1640,50 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                     >
                       <Send className="h-3.5 w-3.5" /> Resend Emails
                     </button>
+                  </div>
+
+                  <div className="border-t border-white/10 pt-3">
+                    <label className="cyber-label !text-[10px]">
+                      Update Registration Status Directly
+                    </label>
+                    <div className="flex flex-col gap-2 sm:flex-row">
+                      <select
+                        className="cyber-input !py-2 !text-xs"
+                        value={selectedRegStatus}
+                        onChange={(e) => setSelectedRegStatus(e.target.value)}
+                      >
+                        <option value="Pending Payment Verification" className="bg-navy-950">
+                          Pending Payment Verification
+                        </option>
+                        <option value="Confirmed" className="bg-navy-950">
+                          Confirmed
+                        </option>
+                        <option value="Rejected" className="bg-navy-950">
+                          Rejected
+                        </option>
+                      </select>
+                      <button
+                        type="button"
+                        disabled={
+                          actionBusy ||
+                          selectedRegStatus === detailModal.registration.registrationStatus
+                        }
+                        onClick={() =>
+                          handleStatusUpdate({
+                            registrationStatus: selectedRegStatus,
+                            confirmMessage: `Change registration status to "${selectedRegStatus}" for ${detailModal.registration.teamName} (${detailModal.registration.registrationId})?`,
+                          })
+                        }
+                        className="btn-primary shrink-0 !px-3 !py-2 !text-xs"
+                      >
+                        {actionBusy ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Save className="h-3.5 w-3.5" />
+                        )}{' '}
+                        Save Status
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -6,6 +6,7 @@ import {
   Clock,
   Loader2,
   Lock,
+  RefreshCw,
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
@@ -14,30 +15,76 @@ import Navbar from '../components/Navbar.jsx';
 import { api } from '../lib/api.js';
 import { DEFAULT_EVENT_INFO } from '../lib/config.js';
 
+const POLL_INTERVAL_MS = 15000;
+
 export default function VerifyPage({ eventInfo = DEFAULT_EVENT_INFO }) {
   const { token } = useParams();
-  const [state, setState] = useState({ loading: true, data: null, error: '' });
+  const [state, setState] = useState({
+    loading: true,
+    refreshing: false,
+    data: null,
+    error: '',
+    refreshError: '',
+    lastSyncedAt: null,
+  });
+
+  const fetchVerification = useCallback(
+    async ({ silent = false } = {}) => {
+      if (!token) return;
+      setState((prev) => ({
+        ...prev,
+        loading: silent ? prev.loading : !prev.data,
+        refreshing: silent || Boolean(prev.data),
+        refreshError: '',
+      }));
+      try {
+        const res = await api.verifyByToken(token);
+        setState({
+          loading: false,
+          refreshing: false,
+          data: res.verification,
+          error: '',
+          refreshError: '',
+          lastSyncedAt: new Date(),
+        });
+      } catch (err) {
+        setState((prev) => ({
+          ...prev,
+          loading: false,
+          refreshing: false,
+          error: prev.data ? '' : err.message || 'Invalid or expired verification QR code.',
+          refreshError: prev.data
+            ? err.message || 'Could not refresh status. Showing last fetched values.'
+            : '',
+        }));
+      }
+    },
+    [token]
+  );
 
   useEffect(() => {
-    let active = true;
-    api
-      .verifyByToken(token)
-      .then((res) => {
-        if (active) setState({ loading: false, data: res.verification, error: '' });
-      })
-      .catch((err) => {
-        if (active) {
-          setState({
-            loading: false,
-            data: null,
-            error: err.message || 'Invalid or expired verification QR code.',
-          });
-        }
-      });
-    return () => {
-      active = false;
+    fetchVerification();
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchVerification({ silent: true });
+      }
+    }, POLL_INTERVAL_MS);
+
+    const handleFocusOrVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        fetchVerification({ silent: true });
+      }
     };
-  }, [token]);
+    window.addEventListener('focus', handleFocusOrVisibility);
+    document.addEventListener('visibilitychange', handleFocusOrVisibility);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', handleFocusOrVisibility);
+      document.removeEventListener('visibilitychange', handleFocusOrVisibility);
+    };
+  }, [fetchVerification]);
 
   const v = state.data;
 
@@ -99,7 +146,31 @@ export default function VerifyPage({ eventInfo = DEFAULT_EVENT_INFO }) {
                 <p className="mt-2 font-mono text-lg font-bold text-storm-yellow">
                   {v.registrationId}
                 </p>
+                <div className="mt-3 flex flex-wrap items-center justify-center gap-3 text-[11px] text-slate-400">
+                  {state.lastSyncedAt && (
+                    <span>
+                      Live status synced {state.lastSyncedAt.toLocaleTimeString('en-IN')}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => fetchVerification({ silent: true })}
+                    disabled={state.refreshing}
+                    className="inline-flex items-center gap-1 rounded-lg border border-electric-400/35 bg-electric-500/10 px-2.5 py-1 font-semibold text-electric-300 hover:bg-electric-500/20 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${state.refreshing ? 'animate-spin' : ''}`}
+                    />
+                    Refresh
+                  </button>
+                </div>
               </div>
+
+              {state.refreshError && (
+                <div className="mt-4 rounded-lg border border-storm-amber/40 bg-storm-orange/10 px-3 py-2 text-center text-[11px] text-storm-yellow">
+                  {state.refreshError}
+                </div>
+              )}
 
               <div className="neon-divider my-6" />
 
@@ -142,13 +213,20 @@ export default function VerifyPage({ eventInfo = DEFAULT_EVENT_INFO }) {
                     <span className="text-xs font-semibold text-slate-400">Not Checked In Yet</span>
                   )}
                 </div>
+
+                {v.updatedAt && (
+                  <div className="pt-2 text-right text-[11px] text-slate-500">
+                    Last updated: {new Date(v.updatedAt).toLocaleString('en-IN')}
+                  </div>
+                )}
               </div>
 
               <div className="mt-6 flex items-start gap-2.5 rounded-xl border border-electric-500/20 bg-navy-950/75 p-3.5 text-[11px] text-slate-400">
                 <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-electric-400" />
                 <span>
                   Privacy protected: personal contact details, college IDs, and transaction
-                  references are restricted to authenticated organizers only.
+                  references are restricted to authenticated organizers only. Status refreshes
+                  automatically every 15 seconds.
                 </span>
               </div>
 
