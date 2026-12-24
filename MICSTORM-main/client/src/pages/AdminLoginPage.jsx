@@ -27,14 +27,14 @@ export default function AdminLoginPage() {
   };
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center px-4 py-12">
-      <div className="mb-8">
+    <div className="relative z-10 flex min-h-screen flex-col items-center justify-center px-4 py-8 sm:py-12">
+      <div className="mb-6 sm:mb-8">
         <Link to="/">
           <LogoMark />
         </Link>
       </div>
 
-      <div className="cyber-card cyber-bracket w-full max-w-md p-8">
+      <div className="cyber-card cyber-bracket relative z-10 w-full max-w-md p-6 sm:p-8">
         <div className="text-center">
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl border border-electric-400/40 bg-electric-500/10">
             <ShieldCheck className="h-6 w-6 text-electric-300" />

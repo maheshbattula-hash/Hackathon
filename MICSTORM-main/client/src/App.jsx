@@ -42,30 +42,32 @@ export default function App() {
   }, []);
 
   return (
-    <div className="relative min-h-screen">
+    <div className="relative min-h-screen isolate">
       <CyberBackground />
-      <Routes>
-        <Route path="/" element={<HomePage eventInfo={config.event} />} />
-        <Route
-          path="/register"
-          element={<RegisterPage eventInfo={config.event} paymentConfig={config.payment} />}
-        />
-        <Route
-          path="/confirmation"
-          element={<ConfirmationPage eventInfo={config.event} />}
-        />
-        <Route path="/verify/:token" element={<VerifyPage eventInfo={config.event} />} />
-        <Route path="/admin/login" element={<AdminLoginPage />} />
-        <Route
-          path="/admin"
-          element={
-            <ProtectedRoute>
-              {(admin) => <AdminDashboardPage admin={admin} eventInfo={config.event} />}
-            </ProtectedRoute>
-          }
-        />
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
+      <div className="relative z-10">
+        <Routes>
+          <Route path="/" element={<HomePage eventInfo={config.event} />} />
+          <Route
+            path="/register"
+            element={<RegisterPage eventInfo={config.event} paymentConfig={config.payment} />}
+          />
+          <Route
+            path="/confirmation"
+            element={<ConfirmationPage eventInfo={config.event} />}
+          />
+          <Route path="/verify/:token" element={<VerifyPage eventInfo={config.event} />} />
+          <Route path="/admin/login" element={<AdminLoginPage />} />
+          <Route
+            path="/admin"
+            element={
+              <ProtectedRoute>
+                {(admin) => <AdminDashboardPage admin={admin} eventInfo={config.event} />}
+              </ProtectedRoute>
+            }
+          />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </div>
     </div>
   );
 }
