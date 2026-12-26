@@ -14,12 +14,13 @@ IS_PRODUCTION = (
 )
 
 EVENT_CONSTANTS = {
-    "EVENT_NAME": "MIC STORM 2027",
+    "EVENT_NAME": "MIC HACKSTORM 2027",
     "MAIN_TAGLINE": "CREATE WITHOUT LIMITS",
     "SECONDARY_TAGLINE": "THINK • BUILD • TRANSFORM",
-    "COLLEGE": "MIC College of Technology",
+    "COLLEGE": "DVR & Dr. HS MIC College of Technology",
     "PARTNER": "DEVNOVATE",
-    "VENUE": "MIC College of Technology, Kanchikacherla, NTR District, Andhra Pradesh – 521180",
+    "VENUE": "DVR & Dr. HS MIC College of Technology, Kanchikacherla, NTR District, Andhra Pradesh – 521180",
+    "VENUE_SHORT": "DVR & Dr. HS MIC College of Technology, Kanchikacherla",
     "VENUE_MAP_URL": "https://maps.app.goo.gl/hbd56yYG1p7coHQE9",
     "REGISTRATION_DEADLINE_ISO": "2027-01-20T23:59:59+05:30",
     "REGISTRATION_DEADLINE_LABEL": "January 20, 2027",
@@ -27,7 +28,7 @@ EVENT_CONSTANTS = {
     "EVENT_TIMING": "9:00 AM – 4:00 PM",
     "DURATION_HOURS": 6,
     "MAX_TEAM_SIZE": 2,
-    "FEE_PER_PERSON": 200,
+    "FEE_PER_PERSON": 0,
     "CURRENCY": "INR",
     "OUTSIDERS_ALLOWED": True,
     "DOMAINS": ["AI / ML", "Cybersecurity", "Blockchain", "Emerging Technologies"],
@@ -37,12 +38,6 @@ EVENT_CONSTANTS = {
     ],
     "ORGANIZER_EMAIL_DEFAULT": "chodisettiakshitha@gmail.com",
 }
-
-DEFAULT_UPI_INSTRUCTIONS = (
-    "Scan the official QR code or pay using the configured UPI ID. Enter the exact calculated fee "
-    "(₹200 for 1 participant, ₹400 for 2 participants). After completing payment, copy your 12-digit "
-    "UPI UTR / Reference ID and upload a clear payment screenshot."
-)
 
 
 def _as_bool(value: str | None, default: bool = False) -> bool:
@@ -96,27 +91,6 @@ def get_env() -> dict:
             os.getenv("SMTP_FROM_EMAIL", "").strip() or os.getenv("SMTP_USER", "").strip()
         ),
         "resend_api_key": os.getenv("RESEND_API_KEY", "").strip(),
-        "blob_token": os.getenv("BLOB_READ_WRITE_TOKEN", "").strip(),
-        "cloudinary_cloud_name": os.getenv("CLOUDINARY_CLOUD_NAME", "").strip(),
-        "cloudinary_api_key": os.getenv("CLOUDINARY_API_KEY", "").strip(),
-        "cloudinary_api_secret": os.getenv("CLOUDINARY_API_SECRET", "").strip(),
-        "allow_mongo_screenshot_fallback": _as_bool(
-            os.getenv("ALLOW_MONGODB_SCREENSHOT_FALLBACK"), True
-        ),
-        "payment_verification_provider": (
-            os.getenv("PAYMENT_VERIFICATION_PROVIDER", "manual_upi") or "manual_upi"
-        )
-        .strip()
-        .lower(),
-        "razorpay_key_id": os.getenv("RAZORPAY_KEY_ID", "").strip(),
-        "razorpay_key_secret": os.getenv("RAZORPAY_KEY_SECRET", "").strip(),
-        "cashfree_client_id": os.getenv("CASHFREE_CLIENT_ID", "").strip(),
-        "cashfree_client_secret": os.getenv("CASHFREE_CLIENT_SECRET", "").strip(),
-        "cashfree_env": (os.getenv("CASHFREE_ENV", "production") or "production").strip().lower(),
-        "default_upi_id": os.getenv("DEFAULT_UPI_ID", "").strip(),
-        "default_upi_payee_name": (
-            os.getenv("DEFAULT_UPI_PAYEE_NAME", EVENT_CONSTANTS["COLLEGE"]).strip()
-        ),
     }
 
 

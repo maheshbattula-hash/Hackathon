@@ -43,7 +43,7 @@ export default function AdminLoginPage() {
             Organizer Admin Portal
           </h1>
           <p className="mt-1 text-xs text-slate-400">
-            Protected area. Authorized MIC STORM 2027 staff only.
+            Protected area. Authorized MIC HACKSTORM 2027 staff only.
           </p>
         </div>
 

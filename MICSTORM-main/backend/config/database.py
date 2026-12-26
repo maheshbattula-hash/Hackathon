@@ -62,21 +62,27 @@ def _create_index_if_missing(coll, keys: list[tuple[str, int]], unique: bool = F
 
 
 def _ensure_indexes(db: Database) -> None:
-    """Create all unique & lookup indexes idempotently (compatible with existing Mongoose DBs)."""
-    _create_index_if_missing(db["registrations"], [("registrationId", ASCENDING)], unique=True)
-    _create_index_if_missing(db["registrations"], [("transactionId", ASCENDING)], unique=True)
-    _create_index_if_missing(db["registrations"], [("qrTokenHash", ASCENDING)], unique=True)
-    _create_index_if_missing(db["registrations"], [("teamLeader.email", ASCENDING)])
-    _create_index_if_missing(db["registrations"], [("createdAt", DESCENDING)])
-    _create_index_if_missing(db["registrations"], [("domain", ASCENDING), ("paymentStatus", ASCENDING)])
+    """Create all unique & lookup indexes idempotently without deleting any existing records."""
+    reg_coll = db["registrations"]
 
-    _create_index_if_missing(db["payment_records"], [("transactionId", ASCENDING)], unique=True)
-    _create_index_if_missing(db["payment_records"], [("registration", ASCENDING)])
-    _create_index_if_missing(db["payment_records"], [("registrationId", ASCENDING)])
-    _create_index_if_missing(db["payment_records"], [("status", ASCENDING)])
+    # Safely drop legacy unique index on transactionId so free registrations never collide
+    # (does NOT remove or modify any existing registration documents).
+    try:
+        for idx_name, info in list(reg_coll.index_information().items()):
+            if list(info.get("key", [])) == [("transactionId", ASCENDING)] and info.get("unique"):
+                reg_coll.drop_index(idx_name)
+                logger.info("Dropped legacy unique index '%s' on registrations.transactionId.", idx_name)
+    except PyMongoError as drop_err:
+        logger.warning("Could not drop legacy transactionId unique index: %s", drop_err)
 
-    _create_index_if_missing(db["payment_screenshots"], [("transactionId", ASCENDING)], unique=True)
-    _create_index_if_missing(db["payment_screenshots"], [("registrationId", ASCENDING)])
+    _create_index_if_missing(reg_coll, [("registrationId", ASCENDING)], unique=True)
+    _create_index_if_missing(reg_coll, [("qrTokenHash", ASCENDING)], unique=True)
+    _create_index_if_missing(reg_coll, [("teamLeader.email", ASCENDING)])
+    _create_index_if_missing(reg_coll, [("teamLeader.mobile", ASCENDING)])
+    _create_index_if_missing(reg_coll, [("secondMember.mobile", ASCENDING)])
+    _create_index_if_missing(reg_coll, [("createdAt", DESCENDING)])
+    _create_index_if_missing(reg_coll, [("domain", ASCENDING), ("registrationStatus", ASCENDING)])
+    _create_index_if_missing(reg_coll, [("checkedIn", ASCENDING)])
 
     _create_index_if_missing(db["admin_users"], [("email", ASCENDING)], unique=True)
 

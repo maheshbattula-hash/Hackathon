@@ -5,9 +5,9 @@ import {
   AlertCircle,
   BarChart3,
   CheckCircle2,
-  Clock,
   Download,
   Eye,
+  FileDown,
   FileSpreadsheet,
   Loader2,
   LogOut,
@@ -25,14 +25,20 @@ import {
   XCircle,
 } from 'lucide-react';
 import LogoMark from '../components/LogoMark.jsx';
-import { api, setAdminToken } from '../lib/api.js';
+import {
+  api,
+  downloadFileFromUrl,
+  getPassPdfUrl,
+  getQrPngUrl,
+  setAdminToken,
+} from '../lib/api.js';
 import { DEFAULT_EVENT_INFO } from '../lib/config.js';
-import { downloadDataUrl, downloadReceiptHtml } from '../lib/receipt.js';
+import { downloadDataUrl, downloadEntryPassHtml } from '../lib/receipt.js';
 
 const TABS = [
   { id: 'overview', label: 'Overview', icon: BarChart3 },
   { id: 'registrations', label: 'Registrations', icon: Users },
-  { id: 'checkin', label: 'QR & Check-In', icon: ScanLine },
+  { id: 'checkin', label: 'Scan QR & Check-In', icon: ScanLine },
   { id: 'emails', label: 'Email Logs', icon: Mail },
   { id: 'settings', label: 'Settings', icon: SettingsIcon },
 ];
@@ -48,18 +54,16 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
   const [filters, setFilters] = useState({
     search: '',
     domain: '',
-    paymentStatus: '',
-    registrationStatus: '',
     collegeCategory: '',
+    checkInStatus: '',
+    registrationStatus: '',
     page: 1,
   });
   const [loadingList, setLoadingList] = useState(false);
 
   // Detail modal
   const [detailModal, setDetailModal] = useState(null);
-  const [screenshotUrl, setScreenshotUrl] = useState('');
-  const [rejectReason, setRejectReason] = useState('');
-  const [selectedRegStatus, setSelectedRegStatus] = useState('Pending Payment Verification');
+  const [selectedRegStatus, setSelectedRegStatus] = useState('Confirmed');
   const [actionBusy, setActionBusy] = useState(false);
 
   // Check-in scanner
@@ -176,78 +180,55 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
 
   const openDetail = async (regId) => {
     try {
-      setScreenshotUrl((prev) => {
-        if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
-        return '';
-      });
-      setRejectReason('');
       const res = await api.getRegistrationDetail(regId);
       setDetailModal(res);
-      setSelectedRegStatus(
-        res.registration?.registrationStatus || 'Pending Payment Verification'
-      );
-
-      // Load screenshot securely if stored in MongoDB
-      const shot = res.payment?.screenshot;
-      if (shot?.storageProvider === 'mongodb' && shot.screenshotDocId) {
-        const blob = await api.fetchScreenshotBlob(shot.screenshotDocId);
-        setScreenshotUrl(URL.createObjectURL(blob));
-      } else if (shot?.url && /^https?:\/\//.test(shot.url)) {
-        setScreenshotUrl(shot.url);
-      }
+      setSelectedRegStatus(res.registration?.registrationStatus || 'Confirmed');
     } catch (err) {
       showToast('error', err.message);
     }
   };
 
   const closeDetail = () => {
-    if (screenshotUrl && screenshotUrl.startsWith('blob:')) {
-      URL.revokeObjectURL(screenshotUrl);
-    }
-    setScreenshotUrl('');
     setDetailModal(null);
   };
 
-  const handleStatusUpdate = async ({ status, registrationStatus, confirmMessage }) => {
+  const handleRegStatusSave = async () => {
     const target = detailModal?.registration;
     if (!target?._id) return;
-    if (confirmMessage && !window.confirm(confirmMessage)) return;
-
+    if (
+      !window.confirm(
+        `Change registration status to "${selectedRegStatus}" for ${target.teamName} (${target.registrationId})?`
+      )
+    ) {
+      return;
+    }
     setActionBusy(true);
     try {
-      const payload = { notifyLeader: Boolean(status) };
-      if (status) {
-        payload.status = status;
-        payload.rejectionReason = status === 'Rejected' ? rejectReason : '';
-      }
-      if (registrationStatus) {
-        payload.registrationStatus = registrationStatus;
-      }
-
-      const res = await api.updatePaymentStatus(target._id, payload);
-      if (!res?.success || !res?.registration) {
-        throw new Error(res?.message || 'Status update was not confirmed by the server.');
-      }
-
-      // Sync detail modal directly from the persisted MongoDB document returned by the backend
+      const res = await api.updateRegistrationStatus(target._id, {
+        registrationStatus: selectedRegStatus,
+      });
       setDetailModal((prev) =>
         prev && prev.registration?._id === target._id
-          ? {
-              ...prev,
-              registration: res.registration,
-              payment: res.payment || prev.payment,
-            }
+          ? { ...prev, registration: res.registration }
           : prev
       );
-      setSelectedRegStatus(
-        res.registration.registrationStatus || 'Pending Payment Verification'
-      );
-      if (status !== 'Rejected') setRejectReason('');
-
-      showToast('success', res.message || 'Status updated successfully.');
+      showToast('success', res.message);
       await Promise.all([loadRegistrations(), loadStats()]);
     } catch (err) {
-      showToast('error', err.message || 'Failed to update status.');
+      showToast('error', err.message);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleModalCheckIn = async (regId) => {
+    setActionBusy(true);
+    try {
+      const res = await api.checkInAttendance({ identifier: regId, method: 'manual_admin' });
+      showToast('success', res.message);
+      await Promise.all([openDetail(regId), loadRegistrations(), loadStats()]);
+    } catch (err) {
+      showToast('error', err.message);
     } finally {
       setActionBusy(false);
     }
@@ -257,14 +238,18 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
     setActionBusy(true);
     try {
       const res = await api.resendEmail(regId);
+      const leaderStatus = res.result.leader;
       showToast(
-        'success',
-        `Emails processed — Organizer: ${res.result.organizer}, Leader: ${res.result.leader}`
+        leaderStatus === 'Sent' ? 'success' : 'error',
+        leaderStatus === 'Sent'
+          ? `Entry pass re-sent — Organizer: ${res.result.organizer}, Participant: ${leaderStatus}`
+          : `Email status — Participant: ${leaderStatus}${res.result.leaderError ? ` (${res.result.leaderError})` : ''}`
       );
       if (detailModal?.registration?._id === regId) {
         await openDetail(regId);
       }
       loadEmailLogs();
+      loadStats();
     } catch (err) {
       showToast('error', err.message);
     } finally {
@@ -272,13 +257,13 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
     }
   };
 
-  const handleLookupPass = async (identifierOverride, method = 'qr_scan') => {
-    const target = (identifierOverride ?? checkInInput).trim();
+  const handleLookupPass = useCallback(async (identifierOverride, method = 'qr_scan') => {
+    const target = (identifierOverride ?? '').trim();
     if (!target) {
       setCheckInResult({
         ok: false,
         mode: 'error',
-        message: 'Enter a Registration ID or scan a QR code first.',
+        message: 'INVALID QR CODE',
       });
       return;
     }
@@ -300,14 +285,14 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
         ok: false,
         mode: 'error',
         code: err.code,
-        message: err.message || 'No matching registration found.',
+        message: err.message || 'INVALID QR CODE',
         registration: null,
         attendance: null,
       });
     } finally {
       setLookupBusy(false);
     }
-  };
+  }, []);
 
   const handleCheckIn = async (identifierOverride, method = 'manual_admin') => {
     const target = (identifierOverride ?? checkInInput).trim();
@@ -317,13 +302,14 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
       const res = await api.checkInAttendance({ identifier: target, method });
       setCheckInResult({ ok: true, mode: 'checked_in', ...res });
       setCheckInInput('');
-      loadStats();
+      showToast('success', res.message);
+      await loadStats();
     } catch (err) {
       setCheckInResult({
         ok: false,
-        mode: 'error',
+        mode: err.code === 'ALREADY_CHECKED_IN' ? 'already_checked_in' : 'error',
         code: err.code,
-        message: err.message,
+        message: err.message || 'INVALID QR CODE',
         registration: err.data?.registration || null,
         attendance: err.data?.attendance || null,
       });
@@ -356,7 +342,7 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
           setCheckInResult({
             ok: false,
             mode: 'error',
-            message: 'Could not detect a valid QR code in the uploaded image.',
+            message: 'INVALID QR CODE',
           });
         }
       } finally {
@@ -386,7 +372,7 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
       return 'Camera is already in use by another application or browser tab. Close other apps using the camera and retry.';
     }
     if (name === 'OverconstrainedError' || name === 'ConstraintNotSatisfiedError') {
-      return 'The selected camera is not available with the requested settings. Try choosing another camera.';
+      return 'The selected camera is unavailable with the requested settings. Choose another camera.';
     }
     if (name === 'SecurityError') {
       return 'Camera access requires a secure HTTPS connection (or localhost).';
@@ -419,7 +405,12 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
     const tick = () => {
       if (!cameraActiveRef.current || !streamRef.current) return;
       const video = videoRef.current;
-      if (video && video.readyState >= video.HAVE_CURRENT_DATA && video.videoWidth > 0 && video.videoHeight > 0) {
+      if (
+        video &&
+        video.readyState >= video.HAVE_CURRENT_DATA &&
+        video.videoWidth > 0 &&
+        video.videoHeight > 0
+      ) {
         if (!scanCanvasRef.current) {
           scanCanvasRef.current = document.createElement('canvas');
         }
@@ -447,8 +438,7 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
     };
 
     scanRafRef.current = requestAnimationFrame(tick);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stopCamera]);
+  }, [stopCamera, handleLookupPass]);
 
   const startCamera = useCallback(
     async (deviceIdOverride) => {
@@ -470,7 +460,6 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
         return;
       }
 
-      // Always stop any previous stream before opening a new one
       stopCamera();
       cameraStartingRef.current = true;
       setCameraStarting(true);
@@ -483,7 +472,11 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
         if (targetDeviceId) {
           try {
             stream = await navigator.mediaDevices.getUserMedia({
-              video: { deviceId: { exact: targetDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } },
+              video: {
+                deviceId: { exact: targetDeviceId },
+                width: { ideal: 1280 },
+                height: { ideal: 720 },
+              },
               audio: false,
             });
           } catch (err) {
@@ -499,7 +492,11 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
         } else {
           try {
             stream = await navigator.mediaDevices.getUserMedia({
-              video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+              video: {
+                facingMode: { ideal: 'environment' },
+                width: { ideal: 1280 },
+                height: { ideal: 720 },
+              },
               audio: false,
             });
           } catch (err) {
@@ -511,7 +508,6 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
           }
         }
 
-        // Guard if user switched tabs or clicked Stop while waiting for permission prompt
         if (!cameraStartingRef.current) {
           stream.getTracks().forEach((t) => t.stop());
           return;
@@ -582,33 +578,11 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
     }
   };
 
-  const handleQrFileToSettings = (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-      showToast('error', 'Official Payment QR must be a PNG, JPEG, or WebP image.');
-      return;
-    }
-    if (file.size > 1024 * 1024) {
-      showToast('error', 'Payment QR image must be under 1 MB.');
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      setSettings((prev) => ({ ...prev, paymentQrDataUrl: String(reader.result || '') }));
-    };
-    reader.readAsDataURL(file);
-  };
-
   const handleSaveSettings = async (e) => {
     e.preventDefault();
     setSavingSettings(true);
     try {
       const res = await api.updateSettings({
-        upiId: settings.upiId || '',
-        upiPayeeName: settings.upiPayeeName || '',
-        upiInstructions: settings.upiInstructions || '',
-        paymentQrDataUrl: settings.paymentQrDataUrl || '',
         registrationDeadlineIso: settings.registrationDeadlineIso || '',
         registrationDeadlineLabel: settings.registrationDeadlineLabel || '',
         eventDateLabel: settings.eventDateLabel || '',
@@ -616,7 +590,6 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
         venue: settings.venue || '',
         organizerNotificationEmail: settings.organizerNotificationEmail || '',
         registrationsOpen: settings.registrationsOpen !== false,
-        paymentProvider: settings.paymentProvider || 'manual_upi',
       });
       setSettings(res.settings);
       showToast('success', 'Settings saved and updated live.');
@@ -628,9 +601,9 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
   };
 
   const badgeClass = (status) => {
-    if (status === 'Verified' || status === 'Confirmed' || status === 'Sent')
+    if (status === 'Confirmed' || status === 'Sent' || status === 'Checked In')
       return 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300';
-    if (status === 'Rejected' || status === 'Failed')
+    if (status === 'Cancelled' || status === 'Rejected' || status === 'Failed')
       return 'border-red-400/35 bg-red-500/15 text-red-300';
     return 'border-storm-yellow/35 bg-storm-orange/15 text-storm-yellow';
   };
@@ -661,7 +634,11 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
       {/* Toast */}
       {toast && (
         <div className="fixed right-4 top-20 z-50 max-w-sm rounded-xl border border-white/15 bg-navy-900 px-4 py-3 text-xs font-semibold shadow-2xl">
-          <div className={`flex items-center gap-2 ${toast.type === 'error' ? 'text-red-300' : 'text-emerald-300'}`}>
+          <div
+            className={`flex items-center gap-2 ${
+              toast.type === 'error' ? 'text-red-300' : 'text-emerald-300'
+            }`}
+          >
             {toast.type === 'error' ? (
               <AlertCircle className="h-4 w-4 shrink-0" />
             ) : (
@@ -698,29 +675,36 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
         {/* OVERVIEW TAB */}
         {tab === 'overview' && (
           <div className="space-y-6">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <h1 className="font-display text-2xl font-bold text-white">Event Analytics</h1>
-              <button type="button" onClick={loadStats} className="btn-ghost !px-4 !py-2 !text-xs">
-                <RefreshCw className="h-3.5 w-3.5" /> Refresh
-              </button>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setTab('checkin')}
+                  className="btn-accent !px-4 !py-2 !text-xs"
+                >
+                  <ScanLine className="h-3.5 w-3.5" /> Scan QR
+                </button>
+                <button type="button" onClick={loadStats} className="btn-ghost !px-4 !py-2 !text-xs">
+                  <RefreshCw className="h-3.5 w-3.5" /> Refresh
+                </button>
+              </div>
             </div>
 
             {!stats ? (
               <div className="cyber-card flex items-center justify-center py-16 text-electric-300">
-                <Loader2 className="h-6 w-6 animate-spin mr-2" /> Loading statistics…
+                <Loader2 className="mr-2 h-6 w-6 animate-spin" /> Loading statistics…
               </div>
             ) : (
               <>
-                <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+                <div className="grid grid-cols-2 gap-4 md:grid-cols-3 lg:grid-cols-6">
                   {[
                     { label: 'Total Registrations', value: stats.totalRegistrations, color: 'text-white' },
+                    { label: 'Confirmed', value: stats.confirmedRegistrations, color: 'text-emerald-400' },
                     { label: 'Total Participants', value: stats.totalParticipants, color: 'text-electric-300' },
-                    { label: 'Single Member Teams', value: stats.singleMemberTeams, color: 'text-slate-200' },
-                    { label: 'Two Member Teams', value: stats.twoMemberTeams, color: 'text-storm-yellow' },
-                    { label: 'Pending Payments', value: stats.pendingPayments, color: 'text-storm-amber' },
-                    { label: 'Verified Payments', value: stats.verifiedPayments, color: 'text-emerald-400' },
-                    { label: 'Rejected Payments', value: stats.rejectedPayments, color: 'text-red-400' },
-                    { label: 'Checked-In Teams', value: stats.checkedInTeams, color: 'text-electric-300' },
+                    { label: 'Checked-In Participants', value: stats.checkedInParticipants, color: 'text-emerald-300' },
+                    { label: 'Not Checked-In', value: stats.notCheckedInParticipants, color: 'text-storm-amber' },
+                    { label: 'Checked-In Teams', value: stats.checkedInTeams, color: 'text-storm-yellow' },
                   ].map((card) => (
                     <div key={card.label} className="cyber-card p-5">
                       <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
@@ -746,7 +730,7 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                             : 0;
                         return (
                           <div key={d.domain}>
-                            <div className="flex justify-between text-xs mb-1.5">
+                            <div className="mb-1.5 flex justify-between text-xs">
                               <span className="font-semibold text-slate-200">{d.domain}</span>
                               <span className="font-mono text-electric-300">
                                 {d.count} teams ({d.participants} participants)
@@ -764,21 +748,21 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                     </div>
                   </div>
 
-                  <div className="cyber-card p-6 space-y-4">
+                  <div className="cyber-card space-y-4 p-6">
                     <h2 className="font-heading text-base font-bold text-white">
-                      Revenue &amp; Email Delivery Summary
+                      Team Breakdown &amp; Email Delivery Status
                     </h2>
                     <div className="grid grid-cols-2 gap-3 text-sm">
                       <div className="rounded-xl border border-white/10 bg-navy-950/75 p-4">
-                        <div className="text-xs text-slate-400">Expected Fee Total</div>
+                        <div className="text-xs text-slate-400">Single Member Teams</div>
                         <div className="mt-1 font-display text-2xl font-bold text-white">
-                          ₹{stats.expectedRevenue}
+                          {stats.singleMemberTeams}
                         </div>
                       </div>
-                      <div className="rounded-xl border border-emerald-500/25 bg-emerald-950/25 p-4">
-                        <div className="text-xs text-emerald-300">Verified Revenue</div>
-                        <div className="mt-1 font-display text-2xl font-bold text-emerald-400">
-                          ₹{stats.verifiedRevenue}
+                      <div className="rounded-xl border border-electric-500/25 bg-navy-950/75 p-4">
+                        <div className="text-xs text-electric-300">Two Member Teams</div>
+                        <div className="mt-1 font-display text-2xl font-bold text-storm-yellow">
+                          {stats.twoMemberTeams}
                         </div>
                       </div>
                     </div>
@@ -789,7 +773,10 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                         ['Skipped', stats.emailSummary.Skipped, 'text-storm-amber'],
                         ['Pending', stats.emailSummary.Pending, 'text-slate-300'],
                       ].map(([lbl, val, cls]) => (
-                        <div key={lbl} className="rounded-lg border border-white/10 bg-navy-950/70 p-2.5">
+                        <div
+                          key={lbl}
+                          className="rounded-lg border border-white/10 bg-navy-950/70 p-2.5"
+                        >
                           <div className="text-[10px] uppercase text-slate-400">{lbl}</div>
                           <div className={`mt-1 font-mono text-base font-bold ${cls}`}>{val}</div>
                         </div>
@@ -807,11 +794,11 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
           <div className="space-y-5">
             <div className="cyber-card p-5">
               <div className="grid gap-3 md:grid-cols-12">
-                <div className="relative md:col-span-3">
+                <div className="relative md:col-span-4">
                   <Search className="absolute left-3 top-3.5 h-4 w-4 text-slate-500" />
                   <input
                     className="cyber-input !pl-9"
-                    placeholder="Search ID, team, email, UTR…"
+                    placeholder="Search name, ID, email, mobile…"
                     value={filters.search}
                     onChange={(e) => setFilters((p) => ({ ...p, search: e.target.value, page: 1 }))}
                   />
@@ -828,43 +815,32 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                 </select>
                 <select
                   className="cyber-input md:col-span-2"
-                  value={filters.paymentStatus}
+                  value={filters.checkInStatus}
                   onChange={(e) =>
-                    setFilters((p) => ({ ...p, paymentStatus: e.target.value, page: 1 }))
+                    setFilters((p) => ({ ...p, checkInStatus: e.target.value, page: 1 }))
                   }
                 >
-                  <option value="" className="bg-navy-950">All Payments</option>
-                  <option value="Pending Verification" className="bg-navy-950">Pending Verification</option>
-                  <option value="Verified" className="bg-navy-950">Verified</option>
-                  <option value="Rejected" className="bg-navy-950">Rejected</option>
+                  <option value="" className="bg-navy-950">All Check-In</option>
+                  <option value="checked_in" className="bg-navy-950">Checked In</option>
+                  <option value="not_checked_in" className="bg-navy-950">Not Checked In</option>
                 </select>
                 <select
                   className="cyber-input md:col-span-2"
-                  value={filters.registrationStatus}
-                  onChange={(e) =>
-                    setFilters((p) => ({ ...p, registrationStatus: e.target.value, page: 1 }))
-                  }
-                >
-                  <option value="" className="bg-navy-950">All Reg Status</option>
-                  <option value="Pending Payment Verification" className="bg-navy-950">Pending Verification</option>
-                  <option value="Confirmed" className="bg-navy-950">Confirmed</option>
-                  <option value="Rejected" className="bg-navy-950">Rejected</option>
-                </select>
-                <select
-                  className="cyber-input md:col-span-1"
                   value={filters.collegeCategory}
                   onChange={(e) =>
                     setFilters((p) => ({ ...p, collegeCategory: e.target.value, page: 1 }))
                   }
                 >
-                  <option value="" className="bg-navy-950">All</option>
-                  <option value="MIC College" className="bg-navy-950">MIC</option>
-                  <option value="Other College" className="bg-navy-950">Other</option>
+                  <option value="" className="bg-navy-950">All Colleges</option>
+                  <option value="MIC College" className="bg-navy-950">MIC College</option>
+                  <option value="Other College" className="bg-navy-950">Other College</option>
                 </select>
                 <div className="flex gap-2 md:col-span-2">
                   <button
                     type="button"
-                    onClick={() => api.downloadExport('csv', filters).catch((e) => showToast('error', e.message))}
+                    onClick={() =>
+                      api.downloadExport('csv', filters).catch((e) => showToast('error', e.message))
+                    }
                     className="btn-ghost flex-1 !px-2 !py-2 !text-[11px]"
                     title="Export CSV"
                   >
@@ -872,7 +848,9 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                   </button>
                   <button
                     type="button"
-                    onClick={() => api.downloadExport('excel', filters).catch((e) => showToast('error', e.message))}
+                    onClick={() =>
+                      api.downloadExport('excel', filters).catch((e) => showToast('error', e.message))
+                    }
                     className="btn-primary flex-1 !px-2 !py-2 !text-[11px]"
                     title="Export Excel"
                   >
@@ -888,11 +866,10 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                   <thead className="border-b border-white/10 bg-navy-950/90 text-[11px] uppercase tracking-wider text-slate-400">
                     <tr>
                       <th className="px-4 py-3.5">Reg ID</th>
-                      <th className="px-4 py-3.5">Team / Leader</th>
+                      <th className="px-4 py-3.5">Team / Participant</th>
                       <th className="px-4 py-3.5">Domain</th>
-                      <th className="px-4 py-3.5">Size / Fee</th>
-                      <th className="px-4 py-3.5">Txn ID</th>
-                      <th className="px-4 py-3.5">Payment / Reg Status</th>
+                      <th className="px-4 py-3.5">Size</th>
+                      <th className="px-4 py-3.5">Status</th>
                       <th className="px-4 py-3.5">Email</th>
                       <th className="px-4 py-3.5">Check-In</th>
                       <th className="px-4 py-3.5 text-right">Actions</th>
@@ -901,13 +878,13 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                   <tbody className="divide-y divide-white/5">
                     {loadingList ? (
                       <tr>
-                        <td colSpan={9} className="px-4 py-12 text-center text-electric-300">
+                        <td colSpan={8} className="px-4 py-12 text-center text-electric-300">
                           <Loader2 className="mx-auto h-5 w-5 animate-spin" />
                         </td>
                       </tr>
                     ) : registrations.length === 0 ? (
                       <tr>
-                        <td colSpan={9} className="px-4 py-12 text-center text-slate-400">
+                        <td colSpan={8} className="px-4 py-12 text-center text-slate-400">
                           No registrations match your current filters.
                         </td>
                       </tr>
@@ -920,37 +897,34 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                           <td className="px-4 py-3">
                             <div className="font-semibold text-white">{r.teamName}</div>
                             <div className="text-[11px] text-slate-400">
-                              {r.teamLeader?.fullName} • {r.teamLeader?.email}
+                              {r.teamLeader?.fullName} • {r.teamLeader?.email} • {r.teamLeader?.mobile}
                             </div>
                           </td>
                           <td className="px-4 py-3 text-electric-300">{r.domain}</td>
-                          <td className="px-4 py-3">
-                            <span className="font-semibold text-white">{r.participantCount}</span>{' '}
-                            <span className="text-slate-400">/ ₹{r.registrationFee}</span>
-                          </td>
-                          <td className="px-4 py-3 font-mono text-[11px] text-slate-300">
-                            {r.transactionId}
+                          <td className="px-4 py-3 font-semibold text-white">
+                            {r.participantCount}
                           </td>
                           <td className="px-4 py-3">
-                            <div className="flex flex-col items-start gap-1">
-                              <span className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeClass(r.paymentStatus)}`}>
-                                Pay: {r.paymentStatus}
-                              </span>
-                              <span className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeClass(r.registrationStatus)}`}>
-                                Reg: {r.registrationStatus}
-                              </span>
-                            </div>
-                          </td>
-                          <td className="px-4 py-3">
-                            <span className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-bold ${badgeClass(r.emailDeliveryStatus?.organizer?.status)}`}>
-                              {r.emailDeliveryStatus?.organizer?.status || 'Pending'}
+                            <span
+                              className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeClass(r.registrationStatus || 'Confirmed')}`}
+                            >
+                              {r.registrationStatus || 'Confirmed'}
                             </span>
                           </td>
                           <td className="px-4 py-3">
-                            {r.attendance ? (
-                              <span className="text-emerald-400 font-semibold">Checked In</span>
+                            <span
+                              className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-bold ${badgeClass(r.emailDeliveryStatus?.leader?.status)}`}
+                            >
+                              {r.emailDeliveryStatus?.leader?.status || 'Pending'}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3">
+                            {r.checkedIn ? (
+                              <span className="inline-flex rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
+                                Checked In
+                              </span>
                             ) : (
-                              <span className="text-slate-500">—</span>
+                              <span className="text-slate-500">Not Checked In</span>
                             )}
                           </td>
                           <td className="px-4 py-3 text-right">
@@ -1002,15 +976,14 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
         {/* QR & CHECK-IN TAB */}
         {tab === 'checkin' && (
           <div className="grid gap-6 lg:grid-cols-2">
-            <div className="cyber-card p-6 space-y-5">
+            <div className="cyber-card space-y-5 p-6">
               <div>
                 <h2 className="font-display text-xl font-bold text-white">
-                  QR Verification &amp; Attendance
+                  Mobile QR Scanner &amp; Check-In
                 </h2>
                 <p className="mt-1 text-xs text-slate-400">
-                  Scan a participant pass using your camera, upload a QR image, or enter a
-                  Registration ID. Scanning verifies eligibility first without automatically marking
-                  check-in.
+                  Tap <strong>Scan QR</strong> to open the rear camera, upload a QR image, or enter
+                  a Registration ID. Verify participant details before clicking <strong>Check In</strong>.
                 </p>
               </div>
 
@@ -1023,7 +996,7 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
               >
                 <input
                   className="cyber-input font-mono"
-                  placeholder="MS27-1001-XXXX or verification URL/token"
+                  placeholder="MS27-0001-XXXX or verification URL/token"
                   value={checkInInput}
                   onChange={(e) => setCheckInInput(e.target.value)}
                 />
@@ -1043,7 +1016,7 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                     onClick={() => startCamera()}
                     className="btn-primary !text-xs"
                   >
-                    <ScanLine className="h-4 w-4" /> Start Camera Scanner
+                    <ScanLine className="h-4 w-4" /> Scan QR
                   </button>
                 ) : (
                   <button type="button" onClick={stopCamera} className="btn-ghost !text-xs">
@@ -1057,7 +1030,7 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                   </button>
                 )}
 
-                <label className="btn-ghost !text-xs cursor-pointer">
+                <label className="btn-ghost cursor-pointer !text-xs">
                   <Upload className="h-4 w-4" /> Scan QR Image
                   <input
                     type="file"
@@ -1092,7 +1065,7 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                 </div>
               )}
 
-              {/* Always keep <video> mounted on the Check-In tab so srcObject attaches immediately */}
+              {/* Always mounted on the Check-In tab so srcObject attaches reliably */}
               <div
                 className={`relative overflow-hidden rounded-xl border border-electric-400/40 bg-black ${
                   cameraActive || cameraStarting ? 'block' : 'hidden'
@@ -1108,7 +1081,7 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                 {cameraStarting && (
                   <div className="absolute inset-0 flex flex-col items-center justify-center bg-navy-950/80 text-xs text-electric-300">
                     <Loader2 className="h-6 w-6 animate-spin" />
-                    <span className="mt-2">Requesting camera preview…</span>
+                    <span className="mt-2">Requesting rear camera preview…</span>
                   </div>
                 )}
                 {cameraActive && (
@@ -1119,32 +1092,31 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
               </div>
               {cameraActive && (
                 <p className="text-[11px] text-electric-300">
-                  Point the camera at the participant&apos;s QR pass. Detection happens automatically.
+                  Point your smartphone camera at the participant&apos;s QR code. Scanning happens automatically.
                 </p>
               )}
             </div>
 
             <div className="cyber-card p-6">
               <h3 className="font-heading text-base font-bold text-white">
-                Verification &amp; Check-In Status
+                Verification &amp; Check-In Result
               </h3>
               {!checkInResult ? (
                 <div className="mt-8 text-center text-sm text-slate-500">
                   <QrCode className="mx-auto h-12 w-12 opacity-40" />
-                  <p className="mt-3">Scan or enter a participant pass to verify details.</p>
+                  <p className="mt-3">Scan a participant&apos;s QR pass or enter a Registration ID.</p>
                 </div>
               ) : (
                 <div
                   className={`mt-4 rounded-xl border p-5 ${
-                    checkInResult.mode === 'checked_in'
-                      ? 'border-emerald-400/40 bg-emerald-950/30'
-                      : checkInResult.mode === 'lookup' &&
-                          checkInResult.registration?.eligibilityStatus === 'eligible'
-                        ? 'border-emerald-400/40 bg-emerald-950/25'
-                        : checkInResult.mode === 'lookup' &&
-                            checkInResult.registration?.eligibilityStatus === 'pending_verification'
-                          ? 'border-storm-amber/40 bg-storm-orange/15'
-                          : 'border-red-400/40 bg-red-950/30'
+                    checkInResult.mode === 'checked_in' ||
+                    (checkInResult.mode === 'lookup' &&
+                      checkInResult.registration?.eligibilityStatus === 'eligible')
+                      ? 'border-emerald-400/45 bg-emerald-950/30'
+                      : checkInResult.mode === 'already_checked_in' ||
+                          checkInResult.registration?.eligibilityStatus === 'already_checked_in'
+                        ? 'border-storm-amber/45 bg-storm-orange/15'
+                        : 'border-red-400/45 bg-red-950/30'
                   }`}
                 >
                   <div className="flex items-start gap-3">
@@ -1152,75 +1124,71 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                     (checkInResult.mode === 'lookup' &&
                       checkInResult.registration?.eligibilityStatus === 'eligible') ? (
                       <CheckCircle2 className="mt-0.5 h-6 w-6 shrink-0 text-emerald-400" />
-                    ) : checkInResult.mode === 'lookup' &&
-                      checkInResult.registration?.eligibilityStatus === 'pending_verification' ? (
-                      <Clock className="mt-0.5 h-6 w-6 shrink-0 text-storm-yellow" />
                     ) : (
-                      <XCircle className="mt-0.5 h-6 w-6 shrink-0 text-red-400" />
+                      <XCircle
+                        className={`mt-0.5 h-6 w-6 shrink-0 ${
+                          checkInResult.mode === 'already_checked_in' ||
+                          checkInResult.registration?.eligibilityStatus === 'already_checked_in'
+                            ? 'text-storm-yellow'
+                            : 'text-red-400'
+                        }`}
+                      />
                     )}
                     <div>
                       <div className="font-heading text-base font-bold text-white">
                         {checkInResult.mode === 'checked_in'
-                          ? 'Check-In Approved'
+                          ? 'CHECK-IN CONFIRMED'
                           : checkInResult.mode === 'lookup'
-                            ? checkInResult.registration?.eligibilityStatus === 'eligible'
-                              ? 'Pass Valid — Eligible for Check-In'
-                              : checkInResult.registration?.eligibilityStatus === 'pending_verification'
-                                ? 'Pass Found — Payment Pending'
-                                : checkInResult.registration?.eligibilityStatus === 'already_checked_in'
-                                  ? 'Already Checked In'
-                                  : 'Check-In Blocked'
-                            : 'Check-In Blocked'}
+                            ? checkInResult.registration?.eligibilityMessage
+                            : checkInResult.message || 'INVALID QR CODE'}
                       </div>
-                      <p className="mt-1 text-xs text-slate-200">{checkInResult.message}</p>
+                      {checkInResult.mode === 'checked_in' && (
+                        <p className="mt-1 text-xs text-emerald-200">{checkInResult.message}</p>
+                      )}
                     </div>
                   </div>
+
                   {checkInResult.registration && (
                     <div className="mt-4 space-y-1.5 border-t border-white/10 pt-3 text-xs text-slate-200">
                       <div>
-                        ID:{' '}
+                        Registration ID:{' '}
                         <strong className="font-mono text-storm-yellow">
                           {checkInResult.registration.registrationId}
                         </strong>
                       </div>
-                      <div>Team: <strong>{checkInResult.registration.teamName}</strong></div>
-                      <div>Domain: <strong>{checkInResult.registration.domain}</strong></div>
-                      <div>
-                        Leader: <strong>{checkInResult.registration.teamLeaderName}</strong>
-                        {checkInResult.registration.teamLeaderEmail && (
-                          <span className="text-slate-400">
-                            {' '}({checkInResult.registration.teamLeaderEmail})
-                          </span>
-                        )}
-                      </div>
+                      <div>Participant Name: <strong>{checkInResult.registration.teamLeaderName}</strong></div>
+                      <div>Team Name: <strong>{checkInResult.registration.teamName}</strong></div>
+                      <div>College: <strong>{checkInResult.registration.collegeName}</strong></div>
+                      <div>Email: <strong>{checkInResult.registration.teamLeaderEmail}</strong></div>
+                      <div>Mobile: <strong className="font-mono">{checkInResult.registration.teamLeaderMobile}</strong></div>
                       {checkInResult.registration.secondMemberName && (
-                        <div>
-                          2nd Member: <strong>{checkInResult.registration.secondMemberName}</strong>
-                          {checkInResult.registration.secondMemberEmail && (
-                            <span className="text-slate-400">
-                              {' '}({checkInResult.registration.secondMemberEmail})
-                            </span>
-                          )}
+                        <div className="mt-2 border-t border-white/10 pt-2">
+                          <div>2nd Member: <strong>{checkInResult.registration.secondMemberName}</strong></div>
+                          <div>Email: <strong>{checkInResult.registration.secondMemberEmail}</strong></div>
+                          <div>Mobile: <strong className="font-mono">{checkInResult.registration.secondMemberMobile}</strong></div>
                         </div>
                       )}
-                      <div className="flex flex-wrap gap-2 pt-1">
+                      <div>Domain: <strong className="text-electric-300">{checkInResult.registration.domain}</strong></div>
+                      <div className="flex flex-wrap gap-2 pt-2">
                         <span
-                          className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeClass(checkInResult.registration.paymentStatus)}`}
+                          className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeClass(checkInResult.registration.registrationStatus)}`}
                         >
-                          Pay: {checkInResult.registration.paymentStatus}
+                          {checkInResult.registration.registrationStatus}
                         </span>
-                        {checkInResult.registration.registrationStatus && (
-                          <span
-                            className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeClass(checkInResult.registration.registrationStatus)}`}
-                          >
-                            Reg: {checkInResult.registration.registrationStatus}
-                          </span>
-                        )}
+                        <span
+                          className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${
+                            checkInResult.registration.checkedIn
+                              ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300'
+                              : 'border-white/15 bg-navy-950 text-slate-300'
+                          }`}
+                        >
+                          {checkInResult.registration.checkedIn ? 'Checked In' : 'Not Checked In'}
+                        </span>
                       </div>
-                      {checkInResult.attendance?.checkedInAt && (
+                      {checkInResult.registration.checkedInAt && (
                         <div className="text-[11px] text-slate-400">
                           Checked in at:{' '}
-                          {new Date(checkInResult.attendance.checkedInAt).toLocaleString('en-IN')}
+                          {new Date(checkInResult.registration.checkedInAt).toLocaleString('en-IN')}
                         </div>
                       )}
                     </div>
@@ -1240,7 +1208,7 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                               checkInResult.method || 'qr_scan'
                             )
                           }
-                          className="btn-accent !px-4 !py-2 !text-xs"
+                          className="btn-accent !px-5 !py-2.5 !text-xs"
                         >
                           {checkInBusy ? (
                             <>
@@ -1248,7 +1216,7 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                             </>
                           ) : (
                             <>
-                              <CheckCircle2 className="h-4 w-4" /> Confirm Check-In
+                              <CheckCircle2 className="h-4 w-4" /> Check In
                             </>
                           )}
                         </button>
@@ -1309,7 +1277,7 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                           </span>
                         </td>
                         <td className="px-4 py-3 text-slate-300">{log.attempts}</td>
-                        <td className="px-4 py-3 text-[11px] text-slate-400 max-w-xs truncate">
+                        <td className="max-w-xs truncate px-4 py-3 text-[11px] text-slate-400">
                           {log.lastError || (log.sentAt ? new Date(log.sentAt).toLocaleString('en-IN') : '—')}
                         </td>
                       </tr>
@@ -1325,11 +1293,11 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
         {tab === 'settings' && (
           <div className="cyber-card p-6 sm:p-8">
             <h2 className="font-display text-xl font-bold text-white">
-              Event, Payment &amp; Email Configuration
+              Event &amp; Notification Settings
             </h2>
             <p className="mt-1 text-xs text-slate-400">
-              Configure your official UPI ID, payment QR code, deadlines, and notification target.
-              Changes go live immediately across the registration site.
+              Configure event date, timing, registration deadline, venue, and organizer notification
+              email. Changes update live across the registration portal and generated PDF entry passes.
             </p>
 
             {!settings ? (
@@ -1339,70 +1307,21 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
             ) : (
               <form onSubmit={handleSaveSettings} className="mt-6 grid gap-5 md:grid-cols-2">
                 <div>
-                  <label className="cyber-label">Official UPI ID</label>
+                  <label className="cyber-label">Event Date Label</label>
                   <input
-                    className="cyber-input font-mono"
-                    placeholder="yourcollege@upi"
-                    value={settings.upiId || ''}
-                    onChange={(e) => setSettings((p) => ({ ...p, upiId: e.target.value }))}
+                    className="cyber-input"
+                    value={settings.eventDateLabel || ''}
+                    onChange={(e) => setSettings((p) => ({ ...p, eventDateLabel: e.target.value }))}
                   />
                 </div>
                 <div>
-                  <label className="cyber-label">UPI Payee Name</label>
+                  <label className="cyber-label">Event Timing</label>
                   <input
                     className="cyber-input"
-                    value={settings.upiPayeeName || ''}
-                    onChange={(e) => setSettings((p) => ({ ...p, upiPayeeName: e.target.value }))}
+                    value={settings.eventTiming || ''}
+                    onChange={(e) => setSettings((p) => ({ ...p, eventTiming: e.target.value }))}
                   />
                 </div>
-
-                <div className="md:col-span-2">
-                  <label className="cyber-label">UPI Payment Instructions</label>
-                  <textarea
-                    rows={3}
-                    className="cyber-input"
-                    value={settings.upiInstructions || ''}
-                    onChange={(e) => setSettings((p) => ({ ...p, upiInstructions: e.target.value }))}
-                  />
-                </div>
-
-                <div className="md:col-span-2 rounded-xl border border-electric-500/25 bg-navy-950/70 p-4">
-                  <label className="cyber-label">Official Payment QR Code Image</label>
-                  <div className="flex flex-wrap items-center gap-4 mt-2">
-                    {settings.paymentQrDataUrl ? (
-                      <img
-                        src={settings.paymentQrDataUrl}
-                        alt="Configured Payment QR"
-                        className="h-28 w-28 rounded-lg bg-white p-1.5 object-contain"
-                      />
-                    ) : (
-                      <div className="flex h-28 w-28 items-center justify-center rounded-lg border border-dashed border-slate-600 text-[10px] text-slate-400">
-                        No QR Uploaded
-                      </div>
-                    )}
-                    <div className="space-y-2">
-                      <label className="btn-ghost !text-xs cursor-pointer">
-                        <Upload className="h-3.5 w-3.5" /> Upload QR Image (PNG/JPG/WebP)
-                        <input
-                          type="file"
-                          accept="image/png,image/jpeg,image/webp"
-                          className="hidden"
-                          onChange={handleQrFileToSettings}
-                        />
-                      </label>
-                      {settings.paymentQrDataUrl && (
-                        <button
-                          type="button"
-                          onClick={() => setSettings((p) => ({ ...p, paymentQrDataUrl: '' }))}
-                          className="block text-xs text-red-400 hover:underline"
-                        >
-                          Remove QR Image
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
                 <div>
                   <label className="cyber-label">Registration Deadline (Label)</label>
                   <input
@@ -1423,22 +1342,6 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                     }
                   />
                 </div>
-                <div>
-                  <label className="cyber-label">Event Date Label</label>
-                  <input
-                    className="cyber-input"
-                    value={settings.eventDateLabel || ''}
-                    onChange={(e) => setSettings((p) => ({ ...p, eventDateLabel: e.target.value }))}
-                  />
-                </div>
-                <div>
-                  <label className="cyber-label">Event Timing</label>
-                  <input
-                    className="cyber-input"
-                    value={settings.eventTiming || ''}
-                    onChange={(e) => setSettings((p) => ({ ...p, eventTiming: e.target.value }))}
-                  />
-                </div>
                 <div className="md:col-span-2">
                   <label className="cyber-label">Venue Address</label>
                   <input
@@ -1447,7 +1350,7 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                     onChange={(e) => setSettings((p) => ({ ...p, venue: e.target.value }))}
                   />
                 </div>
-                <div>
+                <div className="md:col-span-2">
                   <label className="cyber-label">Organizer Notification Email</label>
                   <input
                     type="email"
@@ -1458,20 +1361,8 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                     }
                   />
                 </div>
-                <div>
-                  <label className="cyber-label">Payment Verification Provider</label>
-                  <select
-                    className="cyber-input"
-                    value={settings.paymentProvider || 'manual_upi'}
-                    onChange={(e) => setSettings((p) => ({ ...p, paymentProvider: e.target.value }))}
-                  >
-                    <option value="manual_upi" className="bg-navy-950">Manual UPI (Admin Verification)</option>
-                    <option value="razorpay" className="bg-navy-950">Razorpay API</option>
-                    <option value="cashfree" className="bg-navy-950">Cashfree API</option>
-                  </select>
-                </div>
 
-                <div className="md:col-span-2 flex items-center gap-3">
+                <div className="flex items-center gap-3 md:col-span-2">
                   <input
                     id="reg-open-toggle"
                     type="checkbox"
@@ -1482,11 +1373,11 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
                     className="h-4 w-4 accent-electric-500"
                   />
                   <label htmlFor="reg-open-toggle" className="text-sm font-semibold text-white">
-                    Accepting New Registrations
+                    Accepting New Free Registrations
                   </label>
                 </div>
 
-                <div className="md:col-span-2 pt-2">
+                <div className="pt-2 md:col-span-2">
                   <button type="submit" disabled={savingSettings} className="btn-accent">
                     {savingSettings ? (
                       <>
@@ -1529,159 +1420,96 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
 
             <div className="mt-6 grid gap-6 md:grid-cols-12">
               <div className="space-y-4 text-xs md:col-span-7">
-                <div className="rounded-xl border border-white/10 bg-navy-950/75 p-4 space-y-2">
+                <div className="space-y-2 rounded-xl border border-white/10 bg-navy-950/75 p-4">
                   <div className="font-bold uppercase tracking-wider text-electric-300">Team Info</div>
                   <div>College: <strong className="text-white">{detailModal.registration.collegeName}</strong> ({detailModal.registration.collegeCategory})</div>
                   <div>Dept / Year: <strong className="text-white">{detailModal.registration.department} • {detailModal.registration.yearOfStudy}</strong></div>
                   <div>Domain: <strong className="text-storm-yellow">{detailModal.registration.domain}</strong></div>
-                  <div>Participants: <strong className="text-white">{detailModal.registration.participantCount}</strong> • Fee: <strong className="text-storm-yellow">₹{detailModal.registration.registrationFee}</strong></div>
+                  <div>Participants: <strong className="text-white">{detailModal.registration.participantCount}</strong> • Fee: <strong className="text-emerald-400">FREE</strong></div>
                 </div>
 
-                <div className="rounded-xl border border-white/10 bg-navy-950/75 p-4 space-y-1.5">
+                <div className="space-y-1.5 rounded-xl border border-white/10 bg-navy-950/75 p-4">
                   <div className="font-bold uppercase tracking-wider text-electric-300">Team Leader</div>
                   <div>Name: <strong className="text-white">{detailModal.registration.teamLeader.fullName}</strong></div>
                   <div>Email: <strong className="text-white">{detailModal.registration.teamLeader.email}</strong></div>
-                  <div>Mobile: <strong className="text-white">{detailModal.registration.teamLeader.mobile}</strong></div>
+                  <div>Mobile: <strong className="font-mono text-white">{detailModal.registration.teamLeader.mobile}</strong></div>
                   <div>College ID: <strong className="text-slate-300">{detailModal.registration.teamLeader.collegeId || '—'}</strong></div>
                 </div>
 
                 {detailModal.registration.hasSecondMember && detailModal.registration.secondMember && (
-                  <div className="rounded-xl border border-white/10 bg-navy-950/75 p-4 space-y-1.5">
+                  <div className="space-y-1.5 rounded-xl border border-white/10 bg-navy-950/75 p-4">
                     <div className="font-bold uppercase tracking-wider text-storm-amber">Second Member</div>
                     <div>Name: <strong className="text-white">{detailModal.registration.secondMember.fullName}</strong></div>
                     <div>Email: <strong className="text-white">{detailModal.registration.secondMember.email}</strong></div>
-                    <div>Mobile: <strong className="text-white">{detailModal.registration.secondMember.mobile}</strong></div>
+                    <div>Mobile: <strong className="font-mono text-white">{detailModal.registration.secondMember.mobile}</strong></div>
                     <div>College ID: <strong className="text-slate-300">{detailModal.registration.secondMember.collegeId || '—'}</strong></div>
                   </div>
                 )}
 
-                <div className="rounded-xl border border-electric-500/25 bg-navy-950/80 p-4 space-y-3">
+                <div className="space-y-3 rounded-xl border border-electric-500/25 bg-navy-950/80 p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-bold uppercase tracking-wider text-electric-300">
-                      Payment &amp; Registration Status
+                      Registration &amp; Check-In Controls
                     </span>
-                    <div className="flex flex-wrap gap-1.5">
-                      <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeClass(detailModal.registration.paymentStatus)}`}>
-                        Pay: {detailModal.registration.paymentStatus}
+                    <div className="flex gap-1.5">
+                      <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeClass(detailModal.registration.registrationStatus || 'Confirmed')}`}>
+                        {detailModal.registration.registrationStatus || 'Confirmed'}
                       </span>
-                      <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeClass(detailModal.registration.registrationStatus)}`}>
-                        Reg: {detailModal.registration.registrationStatus}
+                      <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${detailModal.registration.checkedIn ? badgeClass('Checked In') : 'border-white/15 bg-navy-900 text-slate-300'}`}>
+                        {detailModal.registration.checkedIn ? 'Checked In' : 'Not Checked In'}
                       </span>
                     </div>
                   </div>
-                  <div className="rounded-lg border border-white/10 bg-navy-900/70 px-3 py-2 text-[11px] text-slate-300">
-                    Updating:{' '}
-                    <strong className="font-mono text-storm-yellow">
-                      {detailModal.registration.registrationId}
-                    </strong>{' '}
-                    — <strong className="text-white">{detailModal.registration.teamName}</strong>
-                    {detailModal.registration.updatedAt && (
-                      <div className="mt-0.5 text-slate-500">
-                        Last saved: {new Date(detailModal.registration.updatedAt).toLocaleString('en-IN')}
-                      </div>
-                    )}
-                  </div>
-                  <div>Transaction ID: <strong className="font-mono text-white">{detailModal.registration.transactionId}</strong></div>
-                  {detailModal.payment?.providerResponseSummary && (
-                    <div className="text-slate-400">{detailModal.payment.providerResponseSummary}</div>
+
+                  {detailModal.registration.checkedInAt && (
+                    <div className="text-[11px] text-emerald-300">
+                      Checked in at: {new Date(detailModal.registration.checkedInAt).toLocaleString('en-IN')}
+                    </div>
                   )}
 
-                  <input
-                    className="cyber-input !py-2 !text-xs"
-                    placeholder="Optional rejection reason (sent to leader if rejected)"
-                    value={rejectReason}
-                    onChange={(e) => setRejectReason(e.target.value)}
-                  />
                   <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={actionBusy}
-                      onClick={() => handleStatusUpdate({ status: 'Verified' })}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 font-bold text-navy-950 hover:bg-emerald-400 disabled:opacity-50"
-                    >
-                      {actionBusy ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                      )}{' '}
-                      Verify Payment
-                    </button>
-                    <button
-                      type="button"
-                      disabled={actionBusy}
-                      onClick={() =>
-                        handleStatusUpdate({
-                          status: 'Rejected',
-                          confirmMessage: `Reject payment and registration for ${detailModal.registration.teamName} (${detailModal.registration.registrationId})?`,
-                        })
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-red-500 px-3 py-2 font-bold text-white hover:bg-red-400 disabled:opacity-50"
-                    >
-                      <XCircle className="h-3.5 w-3.5" /> Reject Payment
-                    </button>
-                    <button
-                      type="button"
-                      disabled={actionBusy}
-                      onClick={() =>
-                        handleStatusUpdate({
-                          status: 'Pending Verification',
-                          confirmMessage: `Set payment back to Pending Verification for ${detailModal.registration.teamName} (${detailModal.registration.registrationId})?`,
-                        })
-                      }
-                      className="btn-ghost !px-3 !py-2 !text-xs"
-                    >
-                      <Clock className="h-3.5 w-3.5" /> Set Pending
-                    </button>
+                    {!detailModal.registration.checkedIn &&
+                      detailModal.registration.registrationStatus !== 'Cancelled' && (
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={() => handleModalCheckIn(detailModal.registration.registrationId)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 font-bold text-navy-950 hover:bg-emerald-400 disabled:opacity-50"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" /> Check In
+                        </button>
+                      )}
                     <button
                       type="button"
                       disabled={actionBusy}
                       onClick={() => handleResendEmail(detailModal.registration._id)}
                       className="btn-ghost !px-3 !py-2 !text-xs"
                     >
-                      <Send className="h-3.5 w-3.5" /> Resend Emails
+                      <Send className="h-3.5 w-3.5" /> Resend Entry Pass Email
                     </button>
                   </div>
 
                   <div className="border-t border-white/10 pt-3">
-                    <label className="cyber-label !text-[10px]">
-                      Update Registration Status Directly
-                    </label>
+                    <label className="cyber-label !text-[10px]">Update Registration Status</label>
                     <div className="flex flex-col gap-2 sm:flex-row">
                       <select
                         className="cyber-input !py-2 !text-xs"
                         value={selectedRegStatus}
                         onChange={(e) => setSelectedRegStatus(e.target.value)}
                       >
-                        <option value="Pending Payment Verification" className="bg-navy-950">
-                          Pending Payment Verification
-                        </option>
-                        <option value="Confirmed" className="bg-navy-950">
-                          Confirmed
-                        </option>
-                        <option value="Rejected" className="bg-navy-950">
-                          Rejected
-                        </option>
+                        <option value="Confirmed" className="bg-navy-950">Confirmed</option>
+                        <option value="Cancelled" className="bg-navy-950">Cancelled</option>
                       </select>
                       <button
                         type="button"
                         disabled={
                           actionBusy ||
-                          selectedRegStatus === detailModal.registration.registrationStatus
+                          selectedRegStatus === (detailModal.registration.registrationStatus || 'Confirmed')
                         }
-                        onClick={() =>
-                          handleStatusUpdate({
-                            registrationStatus: selectedRegStatus,
-                            confirmMessage: `Change registration status to "${selectedRegStatus}" for ${detailModal.registration.teamName} (${detailModal.registration.registrationId})?`,
-                          })
-                        }
+                        onClick={handleRegStatusSave}
                         className="btn-primary shrink-0 !px-3 !py-2 !text-xs"
                       >
-                        {actionBusy ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Save className="h-3.5 w-3.5" />
-                        )}{' '}
-                        Save Status
+                        <Save className="h-3.5 w-3.5" /> Save Status
                       </button>
                     </div>
                   </div>
@@ -1690,52 +1518,51 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
 
               <div className="space-y-4 md:col-span-5">
                 <div className="rounded-xl border border-white/10 bg-navy-950/75 p-4 text-center">
-                  <div className="text-xs font-bold uppercase tracking-wider text-electric-300 mb-3">
-                    Payment Screenshot
-                  </div>
-                  {screenshotUrl ? (
-                    <a href={screenshotUrl} target="_blank" rel="noreferrer">
-                      <img
-                        src={screenshotUrl}
-                        alt="Payment proof"
-                        className="mx-auto max-h-56 rounded-lg border border-white/10 object-contain"
-                      />
-                    </a>
-                  ) : (
-                    <p className="py-6 text-xs text-slate-500">No screenshot preview available.</p>
-                  )}
-                </div>
-
-                <div className="rounded-xl border border-white/10 bg-navy-950/75 p-4 text-center">
-                  <div className="text-xs font-bold uppercase tracking-wider text-electric-300 mb-2">
-                    Unique QR Pass
+                  <div className="mb-2 text-xs font-bold uppercase tracking-wider text-electric-300">
+                    Unique QR Digital Entry Pass
                   </div>
                   {detailModal.registration.qrCodeDataUrl && (
                     <img
                       src={detailModal.registration.qrCodeDataUrl}
                       alt="Registration QR"
-                      className="mx-auto h-40 w-40 rounded-lg bg-white p-2"
+                      className="mx-auto h-44 w-44 rounded-lg bg-white p-2"
                     />
                   )}
-                  <div className="mt-3 flex justify-center gap-2">
+                  <div className="mt-4 flex flex-wrap justify-center gap-2">
                     <button
                       type="button"
-                      onClick={() =>
-                        downloadDataUrl(
-                          detailModal.registration.qrCodeDataUrl,
-                          `${detailModal.registration.registrationId}-QR.png`
-                        )
-                      }
-                      className="btn-ghost !px-3 !py-1.5 !text-[11px]"
+                      onClick={() => {
+                        if (detailModal.registration.verifyToken) {
+                          downloadFileFromUrl(
+                            getPassPdfUrl(detailModal.registration.verifyToken),
+                            `${detailModal.registration.registrationId}-Entry-Pass.pdf`
+                          );
+                        } else {
+                          downloadEntryPassHtml(detailModal.registration);
+                        }
+                      }}
+                      className="btn-accent !px-3 !py-1.5 !text-[11px]"
                     >
-                      <Download className="h-3.5 w-3.5" /> QR
+                      <FileDown className="h-3.5 w-3.5" /> Entry Pass (PDF)
                     </button>
                     <button
                       type="button"
-                      onClick={() => downloadReceiptHtml(detailModal.registration)}
-                      className="btn-primary !px-3 !py-1.5 !text-[11px]"
+                      onClick={() => {
+                        if (detailModal.registration.qrCodeDataUrl?.startsWith('data:')) {
+                          downloadDataUrl(
+                            detailModal.registration.qrCodeDataUrl,
+                            `${detailModal.registration.registrationId}-QR.png`
+                          );
+                        } else if (detailModal.registration.verifyToken) {
+                          downloadFileFromUrl(
+                            getQrPngUrl(detailModal.registration.verifyToken),
+                            `${detailModal.registration.registrationId}-QR.png`
+                          );
+                        }
+                      }}
+                      className="btn-ghost !px-3 !py-1.5 !text-[11px]"
                     >
-                      <Download className="h-3.5 w-3.5" /> Receipt
+                      <Download className="h-3.5 w-3.5" /> QR PNG
                     </button>
                   </div>
                 </div>

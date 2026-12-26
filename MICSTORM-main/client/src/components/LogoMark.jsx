@@ -12,7 +12,7 @@ export default function LogoMark({ compact = false }) {
         <div className="leading-none">
           <div className="font-display text-sm font-extrabold tracking-wider text-white sm:text-base">
             <span className="mic-storm-title">
-              MIC <span className="text-electric-400">STORM</span>
+              MIC <span className="text-electric-400">HACKSTORM</span>
             </span>{' '}
             <span className="text-storm-amber">2027</span>
           </div>

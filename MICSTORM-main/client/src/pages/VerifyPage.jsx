@@ -4,15 +4,23 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Download,
+  FileDown,
   Loader2,
   Lock,
   RefreshCw,
+  Send,
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
 import Footer from '../components/Footer.jsx';
 import Navbar from '../components/Navbar.jsx';
-import { api } from '../lib/api.js';
+import {
+  api,
+  downloadFileFromUrl,
+  getPassPdfUrl,
+  getQrPngUrl,
+} from '../lib/api.js';
 import { DEFAULT_EVENT_INFO } from '../lib/config.js';
 
 const POLL_INTERVAL_MS = 15000;
@@ -27,6 +35,7 @@ export default function VerifyPage({ eventInfo = DEFAULT_EVENT_INFO }) {
     refreshError: '',
     lastSyncedAt: null,
   });
+  const [resendMsg, setResendMsg] = useState({ busy: false, ok: null, text: '' });
 
   const fetchVerification = useCallback(
     async ({ silent = false } = {}) => {
@@ -52,7 +61,7 @@ export default function VerifyPage({ eventInfo = DEFAULT_EVENT_INFO }) {
           ...prev,
           loading: false,
           refreshing: false,
-          error: prev.data ? '' : err.message || 'Invalid or expired verification QR code.',
+          error: prev.data ? '' : err.message || 'INVALID QR CODE',
           refreshError: prev.data
             ? err.message || 'Could not refresh status. Showing last fetched values.'
             : '',
@@ -86,17 +95,33 @@ export default function VerifyPage({ eventInfo = DEFAULT_EVENT_INFO }) {
     };
   }, [fetchVerification]);
 
+  const handleResendEmail = async () => {
+    if (!token) return;
+    setResendMsg({ busy: true, ok: null, text: '' });
+    try {
+      const res = await api.resendParticipantPassEmail(token);
+      setResendMsg({ busy: false, ok: true, text: res.message });
+      fetchVerification({ silent: true });
+    } catch (err) {
+      setResendMsg({
+        busy: false,
+        ok: false,
+        text: err.message || 'Unable to resend email right now.',
+      });
+    }
+  };
+
   const v = state.data;
 
   const statusBadge = (status) => {
-    if (status === 'Verified' || status === 'Confirmed') {
+    if (status === 'Confirmed') {
       return (
         <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 px-3 py-1 text-xs font-bold text-emerald-300">
           <CheckCircle2 className="h-3.5 w-3.5" /> {status}
         </span>
       );
     }
-    if (status === 'Rejected' || status === 'Cancelled') {
+    if (status === 'Cancelled' || status === 'Rejected') {
       return (
         <span className="inline-flex items-center gap-1.5 rounded-full border border-red-400/40 bg-red-500/15 px-3 py-1 text-xs font-bold text-red-300">
           <XCircle className="h-3.5 w-3.5" /> {status}
@@ -118,13 +143,13 @@ export default function VerifyPage({ eventInfo = DEFAULT_EVENT_INFO }) {
           {state.loading ? (
             <div className="flex flex-col items-center py-12 text-electric-300">
               <Loader2 className="h-8 w-8 animate-spin" />
-              <p className="mt-3 text-sm">Verifying QR pass securely…</p>
+              <p className="mt-3 text-sm">Verifying digital entry pass…</p>
             </div>
           ) : state.error || !v ? (
             <div className="py-8 text-center">
               <AlertTriangle className="mx-auto h-12 w-12 text-red-400" />
               <h1 className="mt-4 font-display text-xl font-bold text-white">
-                Verification Failed
+                INVALID QR CODE
               </h1>
               <p className="mt-2 text-sm text-slate-400">{state.error}</p>
               <Link to="/" className="btn-ghost mt-6">
@@ -138,10 +163,10 @@ export default function VerifyPage({ eventInfo = DEFAULT_EVENT_INFO }) {
                   <ShieldCheck className="h-7 w-7 text-electric-300" />
                 </div>
                 <p className="mt-4 font-mono text-[11px] font-bold uppercase tracking-[0.25em] text-electric-300">
-                  Official Pass Verification
+                  Official Digital Entry Pass
                 </p>
                 <h1 className="mt-1 font-display text-2xl font-extrabold text-white">
-                  {eventInfo.name}
+                  {v.eventName || eventInfo.name}
                 </h1>
                 <p className="mt-2 font-mono text-lg font-bold text-storm-yellow">
                   {v.registrationId}
@@ -149,7 +174,7 @@ export default function VerifyPage({ eventInfo = DEFAULT_EVENT_INFO }) {
                 <div className="mt-3 flex flex-wrap items-center justify-center gap-3 text-[11px] text-slate-400">
                   {state.lastSyncedAt && (
                     <span>
-                      Live status synced {state.lastSyncedAt.toLocaleTimeString('en-IN')}
+                      Synced {state.lastSyncedAt.toLocaleTimeString('en-IN')}
                     </span>
                   )}
                   <button
@@ -179,8 +204,11 @@ export default function VerifyPage({ eventInfo = DEFAULT_EVENT_INFO }) {
                   ['Team Name', v.teamName],
                   ['Team Leader', v.teamLeaderName],
                   v.secondMemberName ? ['Second Member', v.secondMemberName] : null,
+                  v.collegeName ? ['College', v.collegeName] : null,
                   ['Selected Domain', v.domain],
                   ['Participants', `${v.participantCount}`],
+                  ['Event Date', v.eventDateLabel || eventInfo.eventDateLabel],
+                  ['Entry Fee', 'FREE'],
                 ]
                   .filter(Boolean)
                   .map(([k, val]) => (
@@ -189,7 +217,9 @@ export default function VerifyPage({ eventInfo = DEFAULT_EVENT_INFO }) {
                       className="flex items-center justify-between gap-4 border-b border-white/5 pb-2.5"
                     >
                       <span className="text-slate-400">{k}</span>
-                      <span className="font-semibold text-white">{val}</span>
+                      <span className={`text-right font-semibold ${k === 'Entry Fee' ? 'text-emerald-400' : 'text-white'}`}>
+                        {val}
+                      </span>
                     </div>
                   ))}
 
@@ -198,13 +228,8 @@ export default function VerifyPage({ eventInfo = DEFAULT_EVENT_INFO }) {
                   {statusBadge(v.registrationStatus)}
                 </div>
 
-                <div className="flex items-center justify-between gap-4 border-b border-white/5 pb-2.5">
-                  <span className="text-slate-400">Payment Status</span>
-                  {statusBadge(v.paymentStatus)}
-                </div>
-
                 <div className="flex items-center justify-between gap-4 pt-1">
-                  <span className="text-slate-400">Event Check-In</span>
+                  <span className="text-slate-400">Check-In Status</span>
                   {v.checkedIn ? (
                     <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 px-3 py-1 text-xs font-bold text-emerald-300">
                       <CheckCircle2 className="h-3.5 w-3.5" /> Checked In
@@ -214,19 +239,64 @@ export default function VerifyPage({ eventInfo = DEFAULT_EVENT_INFO }) {
                   )}
                 </div>
 
-                {v.updatedAt && (
-                  <div className="pt-2 text-right text-[11px] text-slate-500">
-                    Last updated: {new Date(v.updatedAt).toLocaleString('en-IN')}
+                {v.checkedIn && v.checkedInAt && (
+                  <div className="text-right text-[11px] text-emerald-300">
+                    Checked in at: {new Date(v.checkedInAt).toLocaleString('en-IN')}
                   </div>
                 )}
               </div>
 
+              <div className="mt-6 flex flex-wrap justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadFileFromUrl(
+                      getPassPdfUrl(token),
+                      `${v.registrationId}-Entry-Pass.pdf`
+                    )
+                  }
+                  className="btn-accent !px-4 !py-2 !text-xs"
+                >
+                  <FileDown className="h-3.5 w-3.5" /> Download Entry Pass
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadFileFromUrl(getQrPngUrl(token), `${v.registrationId}-QR.png`)
+                  }
+                  className="btn-primary !px-4 !py-2 !text-xs"
+                >
+                  <Download className="h-3.5 w-3.5" /> Download QR
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResendEmail}
+                  disabled={resendMsg.busy}
+                  className="btn-ghost !px-4 !py-2 !text-xs"
+                >
+                  {resendMsg.busy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Send className="h-3.5 w-3.5" />
+                  )}
+                  Email Pass
+                </button>
+              </div>
+              {resendMsg.text && (
+                <p
+                  className={`mt-2 text-center text-xs font-semibold ${
+                    resendMsg.ok ? 'text-emerald-300' : 'text-storm-yellow'
+                  }`}
+                >
+                  {resendMsg.text}
+                </p>
+              )}
+
               <div className="mt-6 flex items-start gap-2.5 rounded-xl border border-electric-500/20 bg-navy-950/75 p-3.5 text-[11px] text-slate-400">
                 <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-electric-400" />
                 <span>
-                  Privacy protected: personal contact details, college IDs, and transaction
-                  references are restricted to authenticated organizers only. Status refreshes
-                  automatically every 15 seconds.
+                  Privacy protected: personal contact details are restricted to authorized
+                  organizers only. Status refreshes automatically every 15 seconds.
                 </span>
               </div>
 

@@ -1,29 +1,22 @@
-import hashlib
 import io
 import json
 import logging
 import sys
+from datetime import timedelta
+
 from flask import Blueprint, jsonify, request, send_file
 from pymongo.errors import DuplicateKeyError
 
 from backend.config.database import DatabaseError, get_db, get_db_status
-from backend.config.settings import DEFAULT_UPI_INSTRUCTIONS, EVENT_CONSTANTS, get_env
+from backend.config.settings import EVENT_CONSTANTS, get_env
 from backend.models.collections import iso_utc, utc_now
 from backend.services.email_service import send_registration_emails
-from backend.services.payment_service import (
-    check_duplicate_transaction_id,
-    verify_payment_with_provider,
-)
+from backend.services.pass_service import generate_entry_pass_pdf
 from backend.services.qr_service import create_registration_qr, render_qr_png_bytes
 from backend.services.registration_id_service import generate_registration_id
-from backend.services.storage_service import (
-    StorageError,
-    store_payment_screenshot,
-    validate_screenshot_bytes,
-)
 from backend.utils.rate_limit import rate_limit
-from backend.utils.security import hash_qr_token
-from backend.utils.validation import MAX_SCREENSHOT_BYTES, validate_registration_payload
+from backend.utils.security import escape_regex, hash_qr_token
+from backend.utils.validation import validate_registration_payload
 
 logger = logging.getLogger("micstorm.public")
 public_bp = Blueprint("public", __name__, url_prefix="/api")
@@ -31,10 +24,6 @@ public_bp = Blueprint("public", __name__, url_prefix="/api")
 
 def _default_settings(env: dict) -> dict:
     return {
-        "upiId": env["default_upi_id"],
-        "upiPayeeName": env["default_upi_payee_name"],
-        "upiInstructions": DEFAULT_UPI_INSTRUCTIONS,
-        "paymentQrDataUrl": "",
         "registrationDeadlineIso": EVENT_CONSTANTS["REGISTRATION_DEADLINE_ISO"],
         "registrationDeadlineLabel": EVENT_CONSTANTS["REGISTRATION_DEADLINE_LABEL"],
         "eventDateLabel": EVENT_CONSTANTS["EVENT_DATE_LABEL"],
@@ -42,7 +31,6 @@ def _default_settings(env: dict) -> dict:
         "venue": EVENT_CONSTANTS["VENUE"],
         "organizerNotificationEmail": env["organizer_notification_email"],
         "registrationsOpen": True,
-        "paymentProvider": env["payment_verification_provider"],
     }
 
 
@@ -60,6 +48,17 @@ def _get_effective_settings() -> dict:
     return _default_settings(env)
 
 
+def _resolve_base_url(env: dict) -> str:
+    origin = request.headers.get("Origin", "").strip()
+    if origin and (
+        origin in env["cors_origins"]
+        or origin.endswith(".vercel.app")
+        or origin.endswith(".onrender.com")
+    ):
+        return origin.rstrip("/")
+    return env["app_base_url"].rstrip("/")
+
+
 @public_bp.get("/health")
 def health():
     env = get_env()
@@ -67,7 +66,7 @@ def health():
     return jsonify(
         {
             "success": True,
-            "service": "MIC STORM 2027 API (Python Flask)",
+            "service": f"{EVENT_CONSTANTS['EVENT_NAME']} API (Python Flask)",
             "runtime": f"Python {sys.version.split()[0]}",
             "environment": "vercel-serverless" if env["is_vercel"] else env["env_name"],
             "database": {
@@ -82,15 +81,6 @@ def health():
                 ),
                 "provider": env["email_provider"],
             },
-            "storage": {
-                "vercelBlob": bool(env["blob_token"]),
-                "cloudinary": bool(
-                    env["cloudinary_cloud_name"]
-                    and env["cloudinary_api_key"]
-                    and env["cloudinary_api_secret"]
-                ),
-                "mongoFallback": env["allow_mongo_screenshot_fallback"],
-            },
             "timestamp": iso_utc(utc_now()),
         }
     )
@@ -99,7 +89,6 @@ def health():
 @public_bp.get("/config")
 def get_config():
     settings = _get_effective_settings()
-    payment_configured = bool(settings.get("upiId") or settings.get("paymentQrDataUrl"))
     return jsonify(
         {
             "success": True,
@@ -110,6 +99,7 @@ def get_config():
                 "college": EVENT_CONSTANTS["COLLEGE"],
                 "partner": EVENT_CONSTANTS["PARTNER"],
                 "venue": settings.get("venue") or EVENT_CONSTANTS["VENUE"],
+                "venueShort": EVENT_CONSTANTS["VENUE_SHORT"],
                 "venueMapUrl": EVENT_CONSTANTS["VENUE_MAP_URL"],
                 "registrationDeadlineIso": (
                     settings.get("registrationDeadlineIso")
@@ -123,20 +113,13 @@ def get_config():
                 "eventTiming": settings.get("eventTiming") or EVENT_CONSTANTS["EVENT_TIMING"],
                 "durationHours": EVENT_CONSTANTS["DURATION_HOURS"],
                 "maxTeamSize": EVENT_CONSTANTS["MAX_TEAM_SIZE"],
-                "feePerPerson": EVENT_CONSTANTS["FEE_PER_PERSON"],
+                "feePerPerson": 0,
                 "currency": EVENT_CONSTANTS["CURRENCY"],
+                "isFree": True,
                 "outsidersAllowed": EVENT_CONSTANTS["OUTSIDERS_ALLOWED"],
                 "domains": EVENT_CONSTANTS["DOMAINS"],
                 "coordinators": EVENT_CONSTANTS["COORDINATORS"],
                 "registrationsOpen": settings.get("registrationsOpen", True) is not False,
-            },
-            "payment": {
-                "configured": payment_configured,
-                "provider": settings.get("paymentProvider") or "manual_upi",
-                "upiId": settings.get("upiId") or "",
-                "upiPayeeName": settings.get("upiPayeeName") or EVENT_CONSTANTS["COLLEGE"],
-                "upiInstructions": settings.get("upiInstructions") or DEFAULT_UPI_INSTRUCTIONS,
-                "paymentQrDataUrl": settings.get("paymentQrDataUrl") or "",
             },
         }
     )
@@ -145,7 +128,7 @@ def get_config():
 @public_bp.post("/registrations")
 @rate_limit(
     "registration",
-    max_requests=15,
+    max_requests=20,
     window_seconds=900,
     message="Too many registration attempts from this IP. Please wait 15 minutes and try again.",
 )
@@ -160,15 +143,17 @@ def create_registration():
                 {
                     "success": False,
                     "code": "REGISTRATIONS_CLOSED",
-                    "message": "Registrations for MIC STORM 2027 are currently closed.",
+                    "message": f"Registrations for {EVENT_CONSTANTS['EVENT_NAME']} are currently closed.",
                 }
             ),
             403,
         )
 
-    # Support multipart/form-data (`payload` JSON + `screenshot`) OR direct JSON body
+    # Support direct JSON body OR multipart/form-data (`payload` JSON)
     raw_payload = None
-    if "payload" in request.form:
+    if request.is_json:
+        raw_payload = request.get_json(silent=True)
+    elif "payload" in request.form:
         try:
             raw_payload = json.loads(request.form["payload"])
         except (ValueError, TypeError):
@@ -176,12 +161,9 @@ def create_registration():
                 jsonify({"success": False, "message": "Invalid registration payload format."}),
                 400,
             )
-    elif request.is_json:
-        raw_payload = request.get_json(silent=True)
     else:
         raw_payload = request.form.to_dict() if request.form else None
 
-    # 1. Strict field validation + server-authoritative fee calculation
     ok, validation_result = validate_registration_payload(raw_payload)
     if not ok:
         errors = validation_result
@@ -198,122 +180,42 @@ def create_registration():
         )
 
     data = validation_result
+    leader_email = data["teamLeader"]["email"]
+    now = utc_now()
 
-    # 2. Payment transaction ID format check + optional gateway verification
-    payment_check = verify_payment_with_provider(
-        transaction_id=data["transactionId"],
-        expected_amount=data["registrationFee"],
-        currency=data["currency"],
-        provider=data.get("paymentProvider") or settings.get("paymentProvider") or "manual_upi",
+    # Prevent accidental duplicate submissions (same email + same team name, or rapid double submit)
+    existing_dup = db["registrations"].find_one(
+        {
+            "teamLeader.email": leader_email,
+            "registrationStatus": {"$ne": "Cancelled"},
+            "$or": [
+                {"teamName": {"$regex": f"^{escape_regex(data['teamName'])}$", "$options": "i"}},
+                {"createdAt": {"$gte": now - timedelta(minutes=2)}},
+            ],
+        },
+        {"registrationId": 1, "teamName": 1},
     )
-    if not payment_check["ok"] and payment_check["status"] == "Rejected":
+    if existing_dup:
         return (
             jsonify(
                 {
                     "success": False,
-                    "code": "INVALID_PAYMENT",
-                    "message": payment_check.get("reason") or "Payment verification failed.",
-                }
-            ),
-            400,
-        )
-
-    # 3. Duplicate transaction ID check before uploading or inserting
-    if check_duplicate_transaction_id(db, data["transactionId"]):
-        return (
-            jsonify(
-                {
-                    "success": False,
-                    "code": "DUPLICATE_TRANSACTION_ID",
-                    "message": "This Transaction / Reference ID has already been submitted. Duplicate payment IDs are not permitted.",
+                    "code": "DUPLICATE_REGISTRATION",
+                    "message": (
+                        f"A registration already exists for '{existing_dup.get('teamName')}' "
+                        f"({existing_dup.get('registrationId')}) with this email address."
+                    ),
                 }
             ),
             409,
         )
 
-    # 4. Read & validate payment screenshot (required unless verified directly via gateway API)
-    uploaded_file = request.files.get("screenshot")
-    file_bytes: bytes | None = None
-    file_mime = ""
-    file_name = ""
-    if uploaded_file and uploaded_file.filename:
-        file_bytes = uploaded_file.read(MAX_SCREENSHOT_BYTES + 1)
-        if len(file_bytes) > MAX_SCREENSHOT_BYTES:
-            return (
-                jsonify(
-                    {
-                        "success": False,
-                        "code": "INVALID_SCREENSHOT",
-                        "message": "Uploaded screenshot exceeds the 3 MB size limit.",
-                    }
-                ),
-                413,
-            )
-        file_mime = (uploaded_file.mimetype or "").lower()
-        file_name = uploaded_file.filename
-
-    needs_screenshot = payment_check["status"] != "Verified"
-    if needs_screenshot or file_bytes is not None:
-        valid_shot, shot_err = validate_screenshot_bytes(file_bytes, file_mime, file_name)
-        if not valid_shot:
-            return (
-                jsonify(
-                    {
-                        "success": False,
-                        "code": "INVALID_SCREENSHOT",
-                        "message": shot_err,
-                    }
-                ),
-                400,
-            )
-
-    # 5. Generate unique registration ID & non-PII QR verification token
+    # Generate unique registration ID & non-PII signed QR verification token
     registration_id = generate_registration_id(db)
-    origin = request.headers.get("Origin", "").strip()
-    if origin and (origin in env["cors_origins"] or origin.endswith(".vercel.app")):
-        base_url = origin
-    else:
-        base_url = env["app_base_url"]
-
+    base_url = _resolve_base_url(env)
     qr_bundle = create_registration_qr(registration_id, base_url)
+    qr_png_bytes = render_qr_png_bytes(qr_bundle["verifyUrl"], box_size=12)
 
-    # 6. Persist payment screenshot (cloud storage or MongoDB fallback, never local disk)
-    screenshot_meta = {
-        "storageProvider": "none",
-        "url": "",
-        "publicId": "",
-        "mimeType": "",
-        "sizeBytes": 0,
-        "originalName": "",
-        "screenshotDocId": None,
-    }
-    if file_bytes is not None:
-        try:
-            screenshot_meta = store_payment_screenshot(
-                db=db,
-                data=file_bytes,
-                mime_type=file_mime,
-                original_name=file_name,
-                registration_id=registration_id,
-                transaction_id=data["transactionId"],
-            )
-        except StorageError as s_err:
-            return (
-                jsonify({"success": False, "code": s_err.code, "message": s_err.message}),
-                s_err.status_code,
-            )
-
-    reg_status = (
-        "Confirmed" if payment_check["status"] == "Verified" else "Pending Payment Verification"
-    )
-    ip_raw = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
-    ip_hash = (
-        hashlib.sha256((ip_raw + (env["qr_token_secret"] or "salt")).encode("utf-8")).hexdigest()[:16]
-        if ip_raw
-        else ""
-    )
-
-    now = utc_now()
     reg_doc = {
         "registrationId": registration_id,
         "teamName": data["teamName"],
@@ -326,11 +228,11 @@ def create_registration():
         "hasSecondMember": data["hasSecondMember"],
         "secondMember": data["secondMember"],
         "participantCount": data["participantCount"],
-        "registrationFee": data["registrationFee"],
+        "registrationFee": 0,
         "currency": data["currency"],
-        "transactionId": data["transactionId"],
-        "paymentStatus": payment_check["status"],
-        "registrationStatus": reg_status,
+        "registrationStatus": "Confirmed",
+        "checkedIn": False,
+        "checkedInAt": None,
         "qrTokenHash": qr_bundle["tokenHash"],
         "qrTokenPreview": qr_bundle["token"],
         "qrCodeDataUrl": qr_bundle["qrCodeDataUrl"],
@@ -338,87 +240,61 @@ def create_registration():
             "organizer": {"status": "Pending", "sentAt": None, "lastError": ""},
             "leader": {"status": "Pending", "sentAt": None, "lastError": ""},
         },
-        "sourceIpHash": ip_hash,
         "notes": "",
         "createdAt": now,
         "updatedAt": now,
     }
 
-    inserted_id = None
     try:
         res = db["registrations"].insert_one(reg_doc)
-        inserted_id = res.inserted_id
-        reg_doc["_id"] = inserted_id
-
-        db["payment_records"].insert_one(
-            {
-                "registration": inserted_id,
-                "registrationId": registration_id,
-                "transactionId": data["transactionId"],
-                "provider": payment_check["provider"],
-                "expectedAmount": data["registrationFee"],
-                "verifiedAmount": payment_check["verifiedAmount"],
-                "currency": data["currency"],
-                "status": payment_check["status"],
-                "verificationMethod": payment_check["verificationMethod"],
-                "providerResponseSummary": payment_check["summary"],
-                "screenshot": screenshot_meta,
-                "reviewedBy": None,
-                "reviewedByEmail": "",
-                "reviewedAt": None,
-                "rejectionReason": "",
-                "createdAt": now,
-                "updatedAt": now,
-            }
-        )
-    except DuplicateKeyError as dup_err:
-        if inserted_id is not None:
-            db["registrations"].delete_one({"_id": inserted_id})
-        if screenshot_meta.get("screenshotDocId"):
-            db["payment_screenshots"].delete_one({"_id": screenshot_meta["screenshotDocId"]})
-        if "transactionId" in str(dup_err):
-            return (
-                jsonify(
-                    {
-                        "success": False,
-                        "code": "DUPLICATE_TRANSACTION_ID",
-                        "message": "This Transaction / Reference ID has already been used for another registration.",
-                    }
-                ),
-                409,
-            )
+        reg_doc["_id"] = res.inserted_id
+    except DuplicateKeyError:
         return (
             jsonify(
                 {
                     "success": False,
                     "code": "DUPLICATE_RECORD",
-                    "message": "A duplicate registration record was detected.",
+                    "message": "A duplicate registration record was detected. Please try again.",
                 }
             ),
             409,
         )
 
-    # 7. Trigger organizer + leader emails AFTER DB save (never loses registration on email failure)
+    event_overrides = {
+        "venue": settings.get("venue") or EVENT_CONSTANTS["VENUE"],
+        "eventDateLabel": settings.get("eventDateLabel") or EVENT_CONSTANTS["EVENT_DATE_LABEL"],
+        "eventTiming": settings.get("eventTiming") or EVENT_CONSTANTS["EVENT_TIMING"],
+    }
+    pass_pdf_bytes = None
+    try:
+        pass_pdf_bytes = generate_entry_pass_pdf(reg_doc, qr_png_bytes, event_overrides=event_overrides)
+    except Exception as pdf_err:
+        logger.warning("Entry pass PDF generation error: %s", pdf_err)
+
+    # Trigger emails AFTER DB save (never loses registration on email failure)
     email_results = send_registration_emails(
         db=db,
         registration=reg_doc,
         verify_url=qr_bundle["verifyUrl"],
         organizer_email_override=settings.get("organizerNotificationEmail")
         or env["organizer_notification_email"],
+        qr_png_bytes=qr_png_bytes,
+        pass_pdf_bytes=pass_pdf_bytes,
+        event_overrides=event_overrides,
     )
 
-    txn = reg_doc["transactionId"]
-    masked_txn = f"{'*' * max(0, len(txn) - 4)}{txn[-4:]}" if len(txn) > 4 else "****"
+    leader_email_status = email_results["leader"]["status"]
+    msg = (
+        "Registration successful! Your digital entry pass has been generated and emailed."
+        if leader_email_status == "Sent"
+        else "Registration successful! Your digital entry pass is ready to download below."
+    )
 
     return (
         jsonify(
             {
                 "success": True,
-                "message": (
-                    "Registration confirmed and payment verified!"
-                    if payment_check["status"] == "Verified"
-                    else "Registration saved! Your payment is queued for verification."
-                ),
+                "message": msg,
                 "registration": {
                     "registrationId": reg_doc["registrationId"],
                     "teamName": reg_doc["teamName"],
@@ -433,18 +309,26 @@ def create_registration():
                     ),
                     "hasSecondMember": reg_doc["hasSecondMember"],
                     "participantCount": reg_doc["participantCount"],
-                    "registrationFee": reg_doc["registrationFee"],
+                    "registrationFee": 0,
                     "currency": reg_doc["currency"],
-                    "transactionIdMasked": masked_txn,
-                    "paymentStatus": reg_doc["paymentStatus"],
                     "registrationStatus": reg_doc["registrationStatus"],
+                    "checkedIn": False,
+                    "checkedInAt": None,
                     "qrCodeDataUrl": qr_bundle["qrCodeDataUrl"],
                     "verifyToken": qr_bundle["token"],
                     "verifyUrl": qr_bundle["verifyUrl"],
+                    "passPdfUrl": f"/api/pass/{qr_bundle['token']}.pdf",
+                    "qrPngUrl": f"/api/qr/{qr_bundle['token']}.png",
+                    "eventName": EVENT_CONSTANTS["EVENT_NAME"],
+                    "eventDateLabel": event_overrides["eventDateLabel"],
+                    "eventTiming": event_overrides["eventTiming"],
+                    "venue": event_overrides["venue"],
                     "createdAt": iso_utc(reg_doc["createdAt"]),
+                    "updatedAt": iso_utc(reg_doc["updatedAt"]),
                     "emailNotifications": {
                         "organizer": email_results["organizer"]["status"],
-                        "leader": email_results["leader"]["status"],
+                        "leader": leader_email_status,
+                        "leaderError": email_results["leader"].get("error", ""),
                     },
                 },
             }
@@ -456,28 +340,32 @@ def create_registration():
 @public_bp.get("/verify/<token>")
 @rate_limit(
     "verify",
-    max_requests=100,
+    max_requests=120,
     window_seconds=300,
     message="Verification rate limit exceeded. Please try again shortly.",
 )
 def verify_qr(token: str):
     clean = (token or "").strip()
     if len(clean) < 24 or len(clean) > 128:
-        return jsonify({"success": False, "message": "Invalid verification token format."}), 400
+        return jsonify({"success": False, "code": "INVALID_QR", "message": "INVALID QR CODE"}), 400
 
     db = get_db()
+    settings = _get_effective_settings()
     reg = db["registrations"].find_one(
         {"qrTokenHash": hash_qr_token(clean)},
         {
             "registrationId": 1,
             "teamName": 1,
+            "collegeName": 1,
+            "domain": 1,
             "teamLeader.fullName": 1,
             "secondMember.fullName": 1,
             "hasSecondMember": 1,
-            "domain": 1,
             "participantCount": 1,
             "registrationStatus": 1,
-            "paymentStatus": 1,
+            "checkedIn": 1,
+            "checkedInAt": 1,
+            "emailDeliveryStatus": 1,
             "createdAt": 1,
             "updatedAt": 1,
         },
@@ -487,15 +375,23 @@ def verify_qr(token: str):
             jsonify(
                 {
                     "success": False,
-                    "message": "No registration found matching this QR verification token.",
+                    "code": "INVALID_QR",
+                    "message": "INVALID QR CODE",
                 }
             ),
             404,
         )
 
     attendance = db["attendance"].find_one({"registration": reg["_id"]}, {"checkedInAt": 1})
+    is_checked_in = bool(attendance or reg.get("checkedIn"))
+    checked_in_at = (
+        attendance.get("checkedInAt") if attendance else reg.get("checkedInAt")
+    )
+    leader_email_status = ((reg.get("emailDeliveryStatus") or {}).get("leader") or {}).get(
+        "status", "Pending"
+    )
 
-    # Public endpoint NEVER exposes email, mobile, collegeId, transactionId, or screenshot!
+    # Public endpoint NEVER exposes email, mobile, or collegeId!
     return jsonify(
         {
             "success": True,
@@ -503,6 +399,7 @@ def verify_qr(token: str):
                 "valid": True,
                 "registrationId": reg["registrationId"],
                 "teamName": reg["teamName"],
+                "collegeName": reg.get("collegeName", ""),
                 "teamLeaderName": (reg.get("teamLeader") or {}).get("fullName", ""),
                 "secondMemberName": (
                     (reg.get("secondMember") or {}).get("fullName")
@@ -511,10 +408,17 @@ def verify_qr(token: str):
                 ),
                 "domain": reg["domain"],
                 "participantCount": reg["participantCount"],
-                "registrationStatus": reg["registrationStatus"],
-                "paymentStatus": reg["paymentStatus"],
-                "checkedIn": bool(attendance),
-                "checkedInAt": iso_utc(attendance.get("checkedInAt")) if attendance else None,
+                "registrationFee": 0,
+                "registrationStatus": reg.get("registrationStatus") or "Confirmed",
+                "checkedIn": is_checked_in,
+                "checkedInAt": iso_utc(checked_in_at) if checked_in_at else None,
+                "emailDeliveryStatus": leader_email_status,
+                "eventName": EVENT_CONSTANTS["EVENT_NAME"],
+                "eventDateLabel": settings.get("eventDateLabel") or EVENT_CONSTANTS["EVENT_DATE_LABEL"],
+                "eventTiming": settings.get("eventTiming") or EVENT_CONSTANTS["EVENT_TIMING"],
+                "venue": settings.get("venue") or EVENT_CONSTANTS["VENUE"],
+                "passPdfUrl": f"/api/pass/{clean}.pdf",
+                "qrPngUrl": f"/api/qr/{clean}.png",
                 "registeredAt": iso_utc(reg.get("createdAt")),
                 "updatedAt": iso_utc(reg.get("updatedAt") or reg.get("createdAt")),
             },
@@ -531,7 +435,7 @@ def verify_qr(token: str):
 )
 def download_qr_png(token: str):
     clean = (token or "").strip()
-    if len(clean) < 24:
+    if len(clean) < 24 or len(clean) > 128:
         return ("Invalid QR token", 400)
 
     db = get_db()
@@ -540,7 +444,7 @@ def download_qr_png(token: str):
         return ("QR code not found", 404)
 
     env = get_env()
-    verify_url = f"{env['app_base_url']}/verify/{clean}"
+    verify_url = f"{_resolve_base_url(env)}/verify/{clean}"
     png_bytes = render_qr_png_bytes(verify_url, box_size=12)
     resp = send_file(
         io.BytesIO(png_bytes),
@@ -550,3 +454,98 @@ def download_qr_png(token: str):
     )
     resp.headers["Cache-Control"] = "private, max-age=3600"
     return resp
+
+
+@public_bp.get("/pass/<token>.pdf")
+@rate_limit(
+    "pass_pdf",
+    max_requests=60,
+    window_seconds=300,
+    message="Entry pass download rate limit exceeded.",
+)
+def download_entry_pass_pdf(token: str):
+    clean = (token or "").strip()
+    if len(clean) < 24 or len(clean) > 128:
+        return ("Invalid pass token", 400)
+
+    db = get_db()
+    reg = db["registrations"].find_one({"qrTokenHash": hash_qr_token(clean)})
+    if not reg:
+        return ("Entry pass not found", 404)
+
+    env = get_env()
+    settings = _get_effective_settings()
+    verify_url = f"{_resolve_base_url(env)}/verify/{clean}"
+    qr_png_bytes = render_qr_png_bytes(verify_url, box_size=12)
+    pdf_bytes = generate_entry_pass_pdf(
+        reg,
+        qr_png_bytes,
+        event_overrides={
+            "venue": settings.get("venue") or EVENT_CONSTANTS["VENUE"],
+            "eventDateLabel": settings.get("eventDateLabel") or EVENT_CONSTANTS["EVENT_DATE_LABEL"],
+            "eventTiming": settings.get("eventTiming") or EVENT_CONSTANTS["EVENT_TIMING"],
+        },
+    )
+    resp = send_file(
+        io.BytesIO(pdf_bytes),
+        mimetype="application/pdf",
+        as_attachment=True,
+        download_name=f"{reg['registrationId']}-Entry-Pass.pdf",
+    )
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@public_bp.post("/pass/<token>/resend-email")
+@rate_limit(
+    "pass_resend_email",
+    max_requests=5,
+    window_seconds=600,
+    message="Too many email resend requests. Please wait a few minutes and try again.",
+)
+def participant_resend_pass_email(token: str):
+    clean = (token or "").strip()
+    if len(clean) < 24 or len(clean) > 128:
+        return jsonify({"success": False, "code": "INVALID_QR", "message": "INVALID QR CODE"}), 400
+
+    db = get_db()
+    reg = db["registrations"].find_one({"qrTokenHash": hash_qr_token(clean)})
+    if not reg:
+        return jsonify({"success": False, "code": "INVALID_QR", "message": "INVALID QR CODE"}), 404
+
+    env = get_env()
+    settings = _get_effective_settings()
+    verify_url = f"{_resolve_base_url(env)}/verify/{clean}"
+    result = send_registration_emails(
+        db=db,
+        registration=reg,
+        verify_url=verify_url,
+        event_overrides={
+            "venue": settings.get("venue") or EVENT_CONSTANTS["VENUE"],
+            "eventDateLabel": settings.get("eventDateLabel") or EVENT_CONSTANTS["EVENT_DATE_LABEL"],
+            "eventTiming": settings.get("eventTiming") or EVENT_CONSTANTS["EVENT_TIMING"],
+        },
+        include_organizer=False,
+    )
+    leader_res = result["leader"]
+    if leader_res["status"] == "Sent":
+        return jsonify(
+            {
+                "success": True,
+                "status": "Sent",
+                "message": "Your digital entry pass has been re-sent to your registered email address.",
+            }
+        )
+    return (
+        jsonify(
+            {
+                "success": False,
+                "status": leader_res["status"],
+                "message": (
+                    leader_res.get("error")
+                    or "Email delivery is currently unavailable. Please download your PDF entry pass directly."
+                ),
+            }
+        ),
+        503 if leader_res["status"] == "Skipped" else 502,
+    )

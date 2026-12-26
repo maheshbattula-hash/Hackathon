@@ -12,17 +12,7 @@ import RegisterPage from './pages/RegisterPage.jsx';
 import VerifyPage from './pages/VerifyPage.jsx';
 
 export default function App() {
-  const [config, setConfig] = useState({
-    event: DEFAULT_EVENT_INFO,
-    payment: {
-      configured: false,
-      provider: 'manual_upi',
-      upiId: '',
-      upiPayeeName: DEFAULT_EVENT_INFO.college,
-      upiInstructions: '',
-      paymentQrDataUrl: '',
-    },
-  });
+  const [eventInfo, setEventInfo] = useState(DEFAULT_EVENT_INFO);
 
   useEffect(() => {
     let active = true;
@@ -30,7 +20,7 @@ export default function App() {
       .getConfig()
       .then((res) => {
         if (active && res?.event) {
-          setConfig({ event: res.event, payment: res.payment });
+          setEventInfo(res.event);
         }
       })
       .catch(() => {
@@ -46,22 +36,22 @@ export default function App() {
       <CyberBackground />
       <div className="relative z-10">
         <Routes>
-          <Route path="/" element={<HomePage eventInfo={config.event} />} />
+          <Route path="/" element={<HomePage eventInfo={eventInfo} />} />
           <Route
             path="/register"
-            element={<RegisterPage eventInfo={config.event} paymentConfig={config.payment} />}
+            element={<RegisterPage eventInfo={eventInfo} />}
           />
           <Route
             path="/confirmation"
-            element={<ConfirmationPage eventInfo={config.event} />}
+            element={<ConfirmationPage eventInfo={eventInfo} />}
           />
-          <Route path="/verify/:token" element={<VerifyPage eventInfo={config.event} />} />
+          <Route path="/verify/:token" element={<VerifyPage eventInfo={eventInfo} />} />
           <Route path="/admin/login" element={<AdminLoginPage />} />
           <Route
             path="/admin"
             element={
               <ProtectedRoute>
-                {(admin) => <AdminDashboardPage admin={admin} eventInfo={config.event} />}
+                {(admin) => <AdminDashboardPage admin={admin} eventInfo={eventInfo} />}
               </ProtectedRoute>
             }
           />

@@ -10,13 +10,13 @@ import {
   Cpu,
   ExternalLink,
   Globe2,
-  IndianRupee,
   Layers,
   Link2,
   MapPin,
   Phone,
   Shield,
   Sparkles,
+  Ticket,
   Trophy,
   Users,
   Zap,
@@ -37,7 +37,7 @@ const DOMAIN_ICONS = {
 export default function HomePage({ eventInfo = DEFAULT_EVENT_INFO }) {
   const highlights = [
     { label: 'Team Size', value: '2 Members Max', sub: 'Solo or Duo (2nd Optional)', icon: Users, accent: 'text-electric-300' },
-    { label: 'Registration Fee', value: `₹${eventInfo.feePerPerson} / Person`, sub: 'Solo ₹200 • Duo ₹400', icon: IndianRupee, accent: 'text-storm-yellow' },
+    { label: 'Entry Fee', value: 'FREE', sub: 'Instant QR Entry Pass', icon: Ticket, accent: 'text-emerald-400' },
     { label: 'Duration', value: `${eventInfo.durationHours} Hours`, sub: eventInfo.eventTiming, icon: Clock, accent: 'text-electric-300' },
     { label: 'Outsiders', value: 'Allowed', sub: 'Open to all colleges', icon: Globe2, accent: 'text-emerald-400' },
     { label: 'Prizes', value: 'Top 3', sub: 'Exciting Awards & Honors', icon: Trophy, accent: 'text-storm-amber' },
@@ -106,7 +106,7 @@ export default function HomePage({ eventInfo = DEFAULT_EVENT_INFO }) {
         <div className="absolute inset-0 -z-10">
           <img
             src={heroStorm}
-            alt="MIC STORM 2027 futuristic lightning circuit background"
+            alt="MIC HACKSTORM 2027 futuristic lightning circuit background"
             className="h-full w-full object-cover object-center opacity-55 mix-blend-screen"
           />
           <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_36%,rgba(0,180,255,0.2),rgba(4,9,28,0.82)_52%,#020513_100%)]" />
@@ -158,10 +158,10 @@ export default function HomePage({ eventInfo = DEFAULT_EVENT_INFO }) {
           </p>
 
           {/* Main Centered Title */}
-          <h1 className="mt-4 w-full text-center font-display text-4xl font-black leading-[1.06] tracking-[0.06em] sm:text-6xl lg:text-7xl xl:text-[5.25rem]">
+          <h1 className="mt-4 w-full text-center font-display text-4xl font-black leading-[1.06] tracking-[0.05em] sm:text-6xl lg:text-7xl xl:text-[4.75rem]">
             <span className="text-white drop-shadow-[0_0_24px_rgba(255,255,255,0.22)]">MIC</span>{' '}
             <span className="bg-gradient-to-r from-electric-300 via-electric-400 to-electric-600 bg-clip-text text-transparent drop-shadow-[0_0_28px_rgba(0,170,255,0.45)]">
-              STORM
+              HACKSTORM
             </span>{' '}
             <span className="bg-gradient-to-r from-storm-orange via-storm-amber to-storm-yellow bg-clip-text text-transparent drop-shadow-[0_0_28px_rgba(255,136,0,0.45)]">
               2027
@@ -390,14 +390,14 @@ export default function HomePage({ eventInfo = DEFAULT_EVENT_INFO }) {
             </h2>
             <p className="mt-4 text-sm leading-relaxed text-slate-300 sm:text-base">
               Whether you are prototyping your first AI model or defending distributed systems, MIC
-              STORM 2027 gives you a high-voltage arena to think boldly, build cleanly, and transform
-              ideas into working demos.
+              HACKSTORM 2027 gives you a high-voltage arena to think boldly, build cleanly, and
+              transform ideas into working demos.
             </p>
             <ul className="mt-6 space-y-2.5 text-sm text-slate-200">
               {[
-                'Instant unique Registration ID & QR Pass on submission',
-                'Transparent fee: ₹200 (1 member) or ₹400 (2 members)',
-                'Server-verified registration & admin check-in',
+                '100% Free Registration — no payment required',
+                'Instant unique Registration ID & QR Digital Entry Pass',
+                'Automatic PDF & QR entry pass delivery via email',
                 'Open to both MIC College & external college students',
               ].map((line) => (
                 <li key={line} className="flex items-start gap-2.5">
@@ -485,8 +485,8 @@ export default function HomePage({ eventInfo = DEFAULT_EVENT_INFO }) {
                 Questions? Reach Out
               </h2>
               <p className="mt-2 text-sm text-slate-400">
-                Contact our official student coordinators for registration queries, payment
-                confirmations, or campus directions.
+                Contact our official student coordinators for registration queries, digital entry
+                pass help, or campus directions.
               </p>
 
               <div className="mt-6 space-y-4">

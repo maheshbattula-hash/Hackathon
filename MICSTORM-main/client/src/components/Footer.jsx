@@ -87,7 +87,7 @@ export default function Footer({ eventInfo = DEFAULT_EVENT_INFO }) {
         <div className="flex flex-col items-center justify-between gap-3 text-xs text-slate-500 sm:flex-row">
           <p>© 2027 {eventInfo.college} × {eventInfo.partner}. All rights reserved.</p>
           <p className="font-mono tracking-wide text-slate-400">
-            Deadline: {eventInfo.registrationDeadlineLabel} • Fee: ₹{eventInfo.feePerPerson}/person
+            Deadline: {eventInfo.registrationDeadlineLabel} • Entry Fee: FREE
           </p>
         </div>
       </div>

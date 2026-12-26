@@ -86,7 +86,7 @@ def create_app() -> Flask:
         return jsonify(
             {
                 "success": True,
-                "service": "MIC STORM 2027 API (Python Flask)",
+                "service": "MIC HACKSTORM 2027 API (Python Flask)",
                 "health": "/api/health",
                 "config": "/api/config",
                 "frontend": env["app_base_url"],
@@ -103,24 +103,12 @@ def create_app() -> Flask:
 
     @app.errorhandler(DuplicateKeyError)
     def handle_duplicate_key(err: DuplicateKeyError):
-        msg = str(err)
-        if "transactionId" in msg:
-            return (
-                jsonify(
-                    {
-                        "success": False,
-                        "code": "DUPLICATE_TRANSACTION_ID",
-                        "message": "This Transaction / Reference ID has already been used for another registration.",
-                    }
-                ),
-                409,
-            )
         return (
             jsonify(
                 {
                     "success": False,
                     "code": "DUPLICATE_RECORD",
-                    "message": "Duplicate record detected.",
+                    "message": "Duplicate registration record detected.",
                 }
             ),
             409,
@@ -147,7 +135,7 @@ def create_app() -> Flask:
                 {
                     "success": False,
                     "code": "PAYLOAD_TOO_LARGE",
-                    "message": "Uploaded file exceeds the maximum allowed size (3 MB screenshot limit).",
+                    "message": "Request payload exceeds the maximum allowed size.",
                 }
             ),
             413,

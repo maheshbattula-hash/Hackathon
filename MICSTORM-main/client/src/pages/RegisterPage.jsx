@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
@@ -6,13 +6,10 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
-  CreditCard,
-  Info,
   Loader2,
-  Lock,
   QrCode,
   ShieldAlert,
-  Upload,
+  Ticket,
   User,
   UserPlus,
   Users,
@@ -25,17 +22,17 @@ import { DEFAULT_EVENT_INFO } from '../lib/config.js';
 const STEPS = [
   { id: 1, title: 'Team Info', icon: Users },
   { id: 2, title: 'Team Leader', icon: User },
-  { id: 3, title: '2nd Member', icon: UserPlus },
-  { id: 4, title: 'Payment', icon: CreditCard },
+  { id: 3, title: '2nd Member & Submit', icon: UserPlus },
 ];
 
 const YEARS = ['1st Year', '2nd Year', '3rd Year', '4th Year', 'PG / Other'];
 const EMAIL_RX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MOBILE_RX = /^(?:\+?91[\s-]?)?[6-9]\d{9}$/;
 
-export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentConfig }) {
+export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO }) {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
+  const submittingRef = useRef(false);
 
   const initialDomain = eventInfo.domains.includes(searchParams.get('domain'))
     ? searchParams.get('domain')
@@ -56,19 +53,7 @@ export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentCo
     teamLeader: { fullName: '', email: '', mobile: '', collegeId: '' },
     hasSecondMember: false,
     secondMember: { fullName: '', email: '', mobile: '', collegeId: '' },
-    transactionId: '',
-    paymentProvider: paymentConfig?.provider || 'manual_upi',
   });
-
-  const [screenshotFile, setScreenshotFile] = useState(null);
-  const [screenshotPreview, setScreenshotPreview] = useState('');
-
-  const participantCount = form.hasSecondMember ? 2 : 1;
-  // Dynamically calculated & locked fee (matches server-side authority)
-  const calculatedFee = useMemo(
-    () => participantCount * (eventInfo.feePerPerson || 200),
-    [participantCount, eventInfo.feePerPerson]
-  );
 
   const updateField = (key, value) => {
     setForm((prev) => ({ ...prev, [key]: value }));
@@ -80,30 +65,6 @@ export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentCo
     setForm((prev) => ({ ...prev, [role]: { ...prev[role], [key]: value } }));
     setFieldErrors((prev) => ({ ...prev, [`${role}.${key}`]: '' }));
     setErrorBanner('');
-  };
-
-  const handleScreenshotChange = (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-      setFieldErrors((prev) => ({
-        ...prev,
-        screenshot: 'Only PNG, JPG/JPEG, or WebP screenshots are accepted.',
-      }));
-      return;
-    }
-    if (file.size > 3 * 1024 * 1024) {
-      setFieldErrors((prev) => ({
-        ...prev,
-        screenshot: 'Screenshot must be 3 MB or smaller.',
-      }));
-      return;
-    }
-    setScreenshotFile(file);
-    setFieldErrors((prev) => ({ ...prev, screenshot: '' }));
-    const reader = new FileReader();
-    reader.onload = () => setScreenshotPreview(String(reader.result || ''));
-    reader.readAsDataURL(file);
   };
 
   const validateStep = (targetStep) => {
@@ -140,23 +101,13 @@ export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentCo
         errs['secondMember.mobile'] = 'Enter a valid 10-digit Indian mobile number.';
     }
 
-    if (targetStep === 4) {
-      const txn = form.transactionId.trim().toUpperCase().replace(/\s+/g, '');
-      if (!txn || txn.length < 8) {
-        errs.transactionId = 'Enter a valid payment transaction / UTR reference ID.';
-      }
-      if (!screenshotFile) {
-        errs.screenshot = 'Please upload your payment confirmation screenshot.';
-      }
-    }
-
     setFieldErrors(errs);
     return Object.keys(errs).length === 0;
   };
 
   const handleNext = () => {
     if (validateStep(step)) {
-      setStep((s) => Math.min(4, s + 1));
+      setStep((s) => Math.min(3, s + 1));
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   };
@@ -168,15 +119,17 @@ export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentCo
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     setErrorBanner('');
 
-    for (const s of [1, 2, 3, 4]) {
+    for (const s of [1, 2, 3]) {
       if (!validateStep(s)) {
         setStep(s);
         return;
       }
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const payload = {
@@ -201,22 +154,13 @@ export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentCo
               collegeId: form.secondMember.collegeId.trim(),
             }
           : null,
-        transactionId: form.transactionId.trim().toUpperCase().replace(/\s+/g, ''),
-        paymentProvider: form.paymentProvider || paymentConfig?.provider || 'manual_upi',
       };
 
-      const formData = new FormData();
-      formData.append('payload', JSON.stringify(payload));
-      if (screenshotFile) {
-        formData.append('screenshot', screenshotFile);
-      }
-
-      const result = await api.submitRegistration(formData);
-
+      const result = await api.submitRegistration(payload);
       const confirmUrl = result.registration?.verifyToken
         ? `/confirmation?token=${encodeURIComponent(result.registration.verifyToken)}`
         : '/confirmation';
-      // Pass confirmation payload in navigation state + token query so refreshes sync live from MongoDB
+
       navigate(confirmUrl, {
         replace: true,
         state: { registration: result.registration, message: result.message },
@@ -233,6 +177,7 @@ export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentCo
         setFieldErrors((prev) => ({ ...prev, ...mapped }));
       }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -269,7 +214,7 @@ export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentCo
         {/* Header */}
         <div className="mb-8 text-center">
           <p className="font-mono text-xs font-semibold uppercase tracking-[0.25em] text-electric-400">
-            // Official Registration Portal
+            // Official Free Registration Portal
           </p>
           <h1 className="mt-2 font-display text-3xl font-extrabold text-white sm:text-4xl">
             Register for <span className="text-gradient-storm">{eventInfo.name}</span>
@@ -279,11 +224,11 @@ export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentCo
           </p>
         </div>
 
-        {/* Dynamic Locked Fee Summary Bar */}
-        <div className="mb-6 flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-storm-amber/35 bg-gradient-to-r from-navy-900/95 via-navy-850/90 to-navy-900/95 px-5 py-4 shadow-neon-card">
+        {/* Free Entry Banner */}
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-emerald-400/35 bg-gradient-to-r from-navy-900/95 via-navy-850/90 to-navy-900/95 px-5 py-4 shadow-neon-card">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-storm-orange/15 text-storm-yellow">
-              <Users className="h-5 w-5" />
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
+              <Ticket className="h-5 w-5" />
             </div>
             <div>
               <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
@@ -294,19 +239,19 @@ export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentCo
               </div>
             </div>
           </div>
-          <div className="flex items-center gap-2 rounded-xl border border-storm-yellow/40 bg-navy-950/90 px-4 py-2">
-            <Lock className="h-3.5 w-3.5 text-storm-amber" />
-            <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Auto Fee:
+          <div className="flex items-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-950/40 px-4 py-2">
+            <QrCode className="h-4 w-4 text-emerald-300" />
+            <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+              Entry Fee:
             </span>
-            <span className="font-display text-xl font-extrabold text-storm-yellow">
-              ₹{calculatedFee}
+            <span className="font-display text-lg font-extrabold text-emerald-400">
+              FREE
             </span>
           </div>
         </div>
 
         {/* Multi-Step Progress Indicator */}
-        <div className="mb-8 grid grid-cols-4 gap-2 sm:gap-3">
+        <div className="mb-8 grid grid-cols-3 gap-2 sm:gap-3">
           {STEPS.map((s) => {
             const Icon = s.icon;
             const active = step === s.id;
@@ -486,7 +431,7 @@ export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentCo
                   Step 2 — Team Leader Details
                 </h2>
                 <p className="mt-1 text-xs text-slate-400">
-                  All communication and your confirmation pass will be sent to this email address.
+                  Your unique QR Digital Entry Pass (PDF &amp; PNG) will be sent automatically to this email address.
                 </p>
               </div>
 
@@ -547,16 +492,15 @@ export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentCo
             </div>
           )}
 
-          {/* STEP 3 — SECOND MEMBER (OPTIONAL) */}
+          {/* STEP 3 — SECOND MEMBER (OPTIONAL) & CONFIRM */}
           {step === 3 && (
             <div className="space-y-6">
               <div>
                 <h2 className="font-display text-xl font-bold text-white">
-                  Step 3 — Second Member (Optional)
+                  Step 3 — Second Member (Optional) &amp; Confirm
                 </h2>
                 <p className="mt-1 text-xs text-slate-400">
-                  Maximum team size is 2. You can register individually for ₹200 or add a second
-                  member for ₹400 total.
+                  Maximum team size is 2. Registration is completely FREE — your unique QR Digital Entry Pass will be generated immediately upon submission.
                 </p>
               </div>
 
@@ -578,10 +522,10 @@ export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentCo
                       <span className="font-heading text-sm font-bold text-white">
                         No, register individually.
                       </span>
-                      <span className="font-mono text-sm font-bold text-storm-yellow">₹200</span>
+                      <span className="font-mono text-sm font-bold text-emerald-400">FREE</span>
                     </div>
                     <p className="mt-1 text-xs text-slate-400">
-                      1 participant only. Second member fields remain hidden.
+                      1 participant only. Instant QR pass generated right away.
                     </p>
                   </button>
 
@@ -598,10 +542,10 @@ export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentCo
                       <span className="font-heading text-sm font-bold text-white">
                         Yes, add a second member.
                       </span>
-                      <span className="font-mono text-sm font-bold text-storm-yellow">₹400</span>
+                      <span className="font-mono text-sm font-bold text-emerald-400">FREE</span>
                     </div>
                     <p className="mt-1 text-xs text-slate-400">
-                      2 participants total (₹200 × 2). Fill teammate details below.
+                      2 participants total. Fill teammate details below.
                     </p>
                   </button>
                 </div>
@@ -667,162 +611,19 @@ export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentCo
                   </div>
                 </div>
               )}
-            </div>
-          )}
 
-          {/* STEP 4 — PAYMENT & VERIFICATION */}
-          {step === 4 && (
-            <div className="space-y-6">
-              <div>
-                <h2 className="font-display text-xl font-bold text-white">
-                  Step 4 — Payment & Verification
-                </h2>
-                <p className="mt-1 text-xs text-slate-400">
-                  Pay the exact registration fee displayed below and submit your transaction
-                  reference ID and screenshot for verification.
+              {/* Ready Summary */}
+              <div className="rounded-2xl border border-emerald-400/30 bg-emerald-950/20 p-4 text-xs text-slate-200">
+                <div className="flex items-center gap-2 font-bold uppercase tracking-wider text-emerald-300">
+                  <CheckCircle2 className="h-4 w-4" /> Ready to Generate Your Digital Entry Pass
+                </div>
+                <p className="mt-1.5 leading-relaxed text-slate-300">
+                  Team <strong className="text-white">{form.teamName || '—'}</strong> • Domain:{' '}
+                  <strong className="text-electric-300">{form.domain || '—'}</strong> • Leader:{' '}
+                  <strong className="text-white">{form.teamLeader.fullName || '—'}</strong> (
+                  {form.teamLeader.email || '—'}) • Fee:{' '}
+                  <strong className="text-emerald-400">FREE</strong>
                 </p>
-              </div>
-
-              {/* Exact Fee Lock Card */}
-              <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-storm-yellow/45 bg-gradient-to-r from-storm-orange/15 via-navy-900 to-electric-500/10 p-5">
-                <div>
-                  <div className="text-xs font-semibold uppercase tracking-widest text-slate-300">
-                    Exact Amount Payable (Non-editable)
-                  </div>
-                  <div className="mt-1 text-xs text-slate-400">
-                    {participantCount} participant{participantCount > 1 ? 's' : ''} × ₹
-                    {eventInfo.feePerPerson} per person
-                  </div>
-                </div>
-                <div className="flex items-center gap-2 font-display text-3xl font-black text-storm-yellow">
-                  <Lock className="h-5 w-5 text-storm-amber" /> ₹{calculatedFee}
-                </div>
-              </div>
-
-              {/* Official Configurable UPI QR & Details */}
-              <div className="grid gap-5 rounded-2xl border border-electric-500/25 bg-navy-950/80 p-5 md:grid-cols-12">
-                <div className="flex flex-col items-center justify-center rounded-xl border border-white/10 bg-navy-900/90 p-5 md:col-span-5">
-                  {paymentConfig?.paymentQrDataUrl ? (
-                    <>
-                      <img
-                        src={paymentConfig.paymentQrDataUrl}
-                        alt="Official MIC STORM 2027 UPI QR Code"
-                        className="h-44 w-44 rounded-lg bg-white p-2 object-contain"
-                      />
-                      <span className="mt-2 text-[11px] font-semibold uppercase tracking-wider text-electric-300">
-                        Official Payment QR
-                      </span>
-                    </>
-                  ) : (
-                    <div className="text-center py-6">
-                      <QrCode className="mx-auto h-12 w-12 text-slate-500" />
-                      <p className="mt-3 text-xs font-semibold text-storm-amber">
-                        Official QR Not Configured Yet
-                      </p>
-                      <p className="mt-1 text-[11px] text-slate-400">
-                        Organizers must upload the official UPI QR in the Admin Dashboard Settings.
-                      </p>
-                    </div>
-                  )}
-                </div>
-
-                <div className="flex flex-col justify-center space-y-3 md:col-span-7">
-                  <div>
-                    <div className="text-[11px] font-semibold uppercase tracking-widest text-slate-400">
-                      Payee Name
-                    </div>
-                    <div className="font-heading text-sm font-bold text-white">
-                      {paymentConfig?.upiPayeeName || eventInfo.college}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[11px] font-semibold uppercase tracking-widest text-slate-400">
-                      Official UPI ID
-                    </div>
-                    {paymentConfig?.upiId ? (
-                      <div className="mt-1 inline-flex items-center gap-2 rounded-lg border border-electric-400/35 bg-navy-900 px-3 py-1.5 font-mono text-sm font-bold text-electric-300">
-                        {paymentConfig.upiId}
-                      </div>
-                    ) : (
-                      <div className="mt-1 text-xs text-storm-amber">
-                        Not yet configured by Admin — contact coordinators B. Mahesh (8341457479) or
-                        B. Pavan (9347805071).
-                      </div>
-                    )}
-                  </div>
-                  <div className="rounded-xl border border-white/10 bg-navy-900/70 p-3 text-xs leading-relaxed text-slate-300">
-                    {paymentConfig?.upiInstructions ||
-                      'Transfer the exact fee shown above. After completing payment, copy your 12-digit UPI UTR / Reference ID and upload a clear screenshot.'}
-                  </div>
-                </div>
-              </div>
-
-              {/* Payment Proof Inputs */}
-              <div className="grid gap-5 sm:grid-cols-2">
-                <div className="sm:col-span-2">
-                  <label className="cyber-label">Payment Transaction / UTR Reference ID *</label>
-                  <input
-                    className="cyber-input font-mono uppercase tracking-wider"
-                    placeholder="e.g., 435612345678 (12-digit UTR or bank ref)"
-                    value={form.transactionId}
-                    onChange={(e) => updateField('transactionId', e.target.value)}
-                    maxLength={40}
-                  />
-                  {fieldErrors.transactionId && (
-                    <p className="mt-1 text-xs text-red-400">{fieldErrors.transactionId}</p>
-                  )}
-                  <p className="mt-1.5 flex items-center gap-1.5 text-[11px] text-slate-400">
-                    <Info className="h-3.5 w-3.5 text-electric-400" />
-                    Duplicate transaction IDs are rejected automatically at the database level.
-                  </p>
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label className="cyber-label">Payment Screenshot Upload * (PNG/JPG/WebP, max 3 MB)</label>
-                  <label className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-electric-500/30 bg-navy-950/60 p-6 text-center transition-colors hover:border-electric-400">
-                    {screenshotPreview ? (
-                      <div className="space-y-3">
-                        <img
-                          src={screenshotPreview}
-                          alt="Payment screenshot preview"
-                          className="mx-auto max-h-48 rounded-lg border border-white/10 object-contain"
-                        />
-                        <div className="text-xs font-semibold text-emerald-300">
-                          {screenshotFile?.name} ({((screenshotFile?.size || 0) / 1024).toFixed(0)} KB) — Click to replace
-                        </div>
-                      </div>
-                    ) : (
-                      <>
-                        <Upload className="h-8 w-8 text-electric-400" />
-                        <span className="mt-2 text-sm font-semibold text-white">
-                          Click to upload payment screenshot
-                        </span>
-                        <span className="mt-1 text-xs text-slate-400">
-                          Stored securely in persistent cloud storage (verified by organizers only)
-                        </span>
-                      </>
-                    )}
-                    <input
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp"
-                      className="hidden"
-                      onChange={handleScreenshotChange}
-                    />
-                  </label>
-                  {fieldErrors.screenshot && (
-                    <p className="mt-1 text-xs text-red-400">{fieldErrors.screenshot}</p>
-                  )}
-                </div>
-              </div>
-
-              <div className="flex items-start gap-2.5 rounded-xl border border-electric-500/20 bg-electric-500/5 p-3.5 text-xs text-slate-300">
-                <Info className="mt-0.5 h-4 w-4 shrink-0 text-electric-300" />
-                <span>
-                  <strong className="text-white">Honest Verification Policy:</strong> Unless an
-                  automated payment gateway API confirms the transaction server-side, your payment
-                  status will be recorded as <strong className="text-storm-yellow">Pending Verification</strong>{' '}
-                  until an organizer validates your UTR and screenshot.
-                </span>
               </div>
             </div>
           )}
@@ -839,7 +640,7 @@ export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentCo
               </Link>
             )}
 
-            {step < 4 ? (
+            {step < 3 ? (
               <button type="button" onClick={handleNext} className="btn-primary">
                 Continue <ArrowRight className="h-4 w-4" />
               </button>
@@ -847,11 +648,11 @@ export default function RegisterPage({ eventInfo = DEFAULT_EVENT_INFO, paymentCo
               <button type="submit" disabled={submitting} className="btn-accent !px-8">
                 {submitting ? (
                   <>
-                    <Loader2 className="h-4 w-4 animate-spin" /> Submitting Application…
+                    <Loader2 className="h-4 w-4 animate-spin" /> Generating Entry Pass…
                   </>
                 ) : (
                   <>
-                    Submit Application <CheckCircle2 className="h-4 w-4" />
+                    Complete Free Registration <CheckCircle2 className="h-4 w-4" />
                   </>
                 )}
               </button>

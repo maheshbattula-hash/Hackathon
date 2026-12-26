@@ -10,32 +10,25 @@ from pymongo import DESCENDING, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from backend.config.database import get_db
-from backend.config.settings import DEFAULT_UPI_INSTRUCTIONS, EVENT_CONSTANTS, get_env
+from backend.config.settings import EVENT_CONSTANTS, get_env
 from backend.middleware.auth import require_admin_auth, require_roles
 from backend.models.collections import iso_utc, parse_object_id, serialize_doc, utc_now
-from backend.services.email_service import (
-    send_payment_status_update_email,
-    send_registration_emails,
-)
-from backend.utils.security import escape_csv_cell, escape_regex, hash_qr_token, sanitize_text
+from backend.services.email_service import send_registration_emails
+from backend.utils.security import escape_csv_cell, escape_regex, hash_qr_token
 from backend.utils.validation import validate_settings_payload
 
 admin_bp = Blueprint("admin", __name__, url_prefix="/api/admin")
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
-def _build_filter(args) -> dict:
+def _build_filter(args, checked_in_ids: list | None = None) -> dict:
     query: dict = {}
     domain = args.get("domain", "").strip()
     if domain in EVENT_CONSTANTS["DOMAINS"]:
         query["domain"] = domain
 
-    pay_status = args.get("paymentStatus", "").strip()
-    if pay_status in {"Pending Verification", "Verified", "Rejected"}:
-        query["paymentStatus"] = pay_status
-
     reg_status = args.get("registrationStatus", "").strip()
-    if reg_status in {"Pending Payment Verification", "Confirmed", "Rejected"}:
+    if reg_status in {"Confirmed", "Cancelled"}:
         query["registrationStatus"] = reg_status
 
     college_cat = args.get("collegeCategory", "").strip()
@@ -46,16 +39,35 @@ def _build_filter(args) -> dict:
     if college:
         query["collegeName"] = {"$regex": escape_regex(college), "$options": "i"}
 
+    check_in_filter = args.get("checkInStatus", "").strip().lower()
+    if check_in_filter == "checked_in":
+        ors: list[dict] = [{"checkedIn": True}]
+        if checked_in_ids:
+            ors.append({"_id": {"$in": checked_in_ids}})
+        query["$and"] = query.get("$and", []) + [{"$or": ors}]
+    elif check_in_filter == "not_checked_in":
+        clauses: list[dict] = [{"checkedIn": {"$ne": True}}]
+        if checked_in_ids:
+            clauses.append({"_id": {"$nin": checked_in_ids}})
+        query["$and"] = query.get("$and", []) + clauses
+
     search = args.get("search", "").strip()
     if search:
         rx = {"$regex": escape_regex(search), "$options": "i"}
-        query["$or"] = [
-            {"registrationId": rx},
-            {"teamName": rx},
-            {"teamLeader.email": rx},
-            {"teamLeader.fullName": rx},
-            {"secondMember.email": rx},
-            {"transactionId": rx},
+        query["$and"] = query.get("$and", []) + [
+            {
+                "$or": [
+                    {"registrationId": rx},
+                    {"teamName": rx},
+                    {"teamLeader.fullName": rx},
+                    {"teamLeader.email": rx},
+                    {"teamLeader.mobile": rx},
+                    {"secondMember.fullName": rx},
+                    {"secondMember.email": rx},
+                    {"secondMember.mobile": rx},
+                    {"collegeName": rx},
+                ]
+            }
         ]
     return query
 
@@ -87,58 +99,60 @@ def _resolve_registration_by_identifier(db, raw: str):
     return db["registrations"].find_one({"registrationId": clean.upper()})
 
 
-def _serialize_registration_with_verify(reg: dict) -> dict:
+def _serialize_registration_with_links(reg: dict, attendance: dict | None = None) -> dict:
     env = get_env()
     sreg = serialize_doc(reg)
     token = reg.get("qrTokenPreview", "")
     sreg["verifyUrl"] = f"{env['app_base_url']}/verify/{token}" if token else ""
     sreg["verifyToken"] = token
+    sreg["passPdfUrl"] = f"/api/pass/{token}.pdf" if token else ""
+    sreg["qrPngUrl"] = f"/api/qr/{token}.png" if token else ""
+    sreg["registrationFee"] = 0
+    is_checked_in = bool(attendance or reg.get("checkedIn"))
+    checked_in_at = attendance.get("checkedInAt") if attendance else reg.get("checkedInAt")
+    sreg["checkedIn"] = is_checked_in
+    sreg["checkedInAt"] = iso_utc(checked_in_at) if checked_in_at else None
     return sreg
 
 
 def _build_attendance_summary(reg: dict, attendance: dict | None = None) -> dict:
     leader = reg.get("teamLeader") or {}
     second = reg.get("secondMember") or {}
-    pay_status = reg.get("paymentStatus", "")
-    reg_status = reg.get("registrationStatus", "")
+    reg_status = reg.get("registrationStatus") or "Confirmed"
+    is_checked_in = bool(attendance or reg.get("checkedIn"))
+    checked_in_at = attendance.get("checkedInAt") if attendance else reg.get("checkedInAt")
 
-    if pay_status == "Rejected" or reg_status == "Rejected":
+    if reg_status == "Cancelled" or reg_status == "Rejected":
         eligible = False
-        eligibility_status = "rejected"
-        eligibility_message = f"Blocked: {reg['registrationId']} payment or registration was rejected."
-    elif attendance:
+        eligibility_status = "cancelled"
+        eligibility_message = f"REGISTRATION {reg_status.upper()}"
+    elif is_checked_in:
         eligible = False
         eligibility_status = "already_checked_in"
-        eligibility_message = (
-            f"Already checked in: {reg['registrationId']} ({reg['teamName']}) cannot be checked in twice."
-        )
-    elif pay_status == "Verified" and reg_status == "Confirmed":
-        eligible = True
-        eligibility_status = "eligible"
-        eligibility_message = "Verified and confirmed. Eligible for event check-in."
+        eligibility_message = "ALREADY CHECKED IN"
     else:
         eligible = True
-        eligibility_status = "pending_verification"
-        eligibility_message = (
-            f"Payment status is '{pay_status}' and registration status is '{reg_status}'. "
-            "Verify payment before final entry if required."
-        )
+        eligibility_status = "eligible"
+        eligibility_message = "VALID ENTRY – REGISTRATION VERIFIED"
 
     return {
         "_id": str(reg["_id"]),
         "registrationId": reg["registrationId"],
         "teamName": reg["teamName"],
         "collegeName": reg.get("collegeName", ""),
+        "department": reg.get("department", ""),
+        "yearOfStudy": reg.get("yearOfStudy", ""),
         "domain": reg["domain"],
         "teamLeaderName": leader.get("fullName", ""),
         "teamLeaderEmail": leader.get("email", ""),
+        "teamLeaderMobile": leader.get("mobile", ""),
         "secondMemberName": second.get("fullName") if reg.get("hasSecondMember") else None,
         "secondMemberEmail": second.get("email") if reg.get("hasSecondMember") else None,
+        "secondMemberMobile": second.get("mobile") if reg.get("hasSecondMember") else None,
         "participantCount": reg["participantCount"],
-        "paymentStatus": pay_status,
         "registrationStatus": reg_status,
-        "checkedIn": bool(attendance),
-        "checkedInAt": iso_utc(attendance.get("checkedInAt")) if attendance else None,
+        "checkedIn": is_checked_in,
+        "checkedInAt": iso_utc(checked_in_at) if checked_in_at else None,
         "eligible": eligible,
         "eligibilityStatus": eligibility_status,
         "eligibilityMessage": eligibility_message,
@@ -165,22 +179,15 @@ def get_stats():
                     "$group": {
                         "_id": None,
                         "totalRegistrations": {"$sum": 1},
+                        "confirmedRegistrations": {
+                            "$sum": {"$cond": [{"$ne": ["$registrationStatus", "Cancelled"]}, 1, 0]}
+                        },
                         "totalParticipants": {"$sum": "$participantCount"},
                         "singleMemberTeams": {
                             "$sum": {"$cond": [{"$eq": ["$participantCount", 1]}, 1, 0]}
                         },
                         "twoMemberTeams": {
                             "$sum": {"$cond": [{"$eq": ["$participantCount", 2]}, 1, 0]}
-                        },
-                        "expectedRevenue": {"$sum": "$registrationFee"},
-                        "verifiedRevenue": {
-                            "$sum": {
-                                "$cond": [
-                                    {"$eq": ["$paymentStatus", "Verified"]},
-                                    "$registrationFee",
-                                    0,
-                                ]
-                            }
                         },
                     }
                 }
@@ -200,25 +207,27 @@ def get_stats():
             ]
         )
     )
-    payment_counts = list(
-        db["registrations"].aggregate([{"$group": {"_id": "$paymentStatus", "count": {"$sum": 1}}}])
+
+    checked_in_docs = list(
+        db["attendance"].find({}, {"registration": 1, "participantCount": 1})
     )
-    attendance_count = db["attendance"].count_documents({})
+    checked_in_reg_ids = {d["registration"] for d in checked_in_docs}
+    checked_in_teams = len(checked_in_reg_ids)
+    checked_in_participants = sum(int(d.get("participantCount") or 1) for d in checked_in_docs)
+
     email_counts = list(
         db["email_notifications"].aggregate([{"$group": {"_id": "$status", "count": {"$sum": 1}}}])
     )
 
     t = totals[0] if totals else {
         "totalRegistrations": 0,
+        "confirmedRegistrations": 0,
         "totalParticipants": 0,
         "singleMemberTeams": 0,
         "twoMemberTeams": 0,
-        "expectedRevenue": 0,
-        "verifiedRevenue": 0,
     }
-    pay_map = {"Pending Verification": 0, "Verified": 0, "Rejected": 0}
-    for row in payment_counts:
-        pay_map[row["_id"]] = row["count"]
+    total_participants = int(t["totalParticipants"])
+    not_checked_in_participants = max(0, total_participants - checked_in_participants)
 
     domain_lookup = {d["_id"]: d for d in domain_counts}
     domains = [
@@ -238,16 +247,14 @@ def get_stats():
         {
             "success": True,
             "stats": {
-                "totalRegistrations": t["totalRegistrations"],
-                "totalParticipants": t["totalParticipants"],
-                "singleMemberTeams": t["singleMemberTeams"],
-                "twoMemberTeams": t["twoMemberTeams"],
-                "expectedRevenue": t["expectedRevenue"],
-                "verifiedRevenue": t["verifiedRevenue"],
-                "pendingPayments": pay_map["Pending Verification"],
-                "verifiedPayments": pay_map["Verified"],
-                "rejectedPayments": pay_map["Rejected"],
-                "checkedInTeams": attendance_count,
+                "totalRegistrations": int(t["totalRegistrations"]),
+                "confirmedRegistrations": int(t["confirmedRegistrations"]),
+                "totalParticipants": total_participants,
+                "singleMemberTeams": int(t["singleMemberTeams"]),
+                "twoMemberTeams": int(t["twoMemberTeams"]),
+                "checkedInTeams": checked_in_teams,
+                "checkedInParticipants": checked_in_participants,
+                "notCheckedInParticipants": not_checked_in_participants,
                 "domains": domains,
                 "emailSummary": email_map,
             },
@@ -259,7 +266,10 @@ def get_stats():
 @require_admin_auth
 def list_registrations():
     db = get_db()
-    flt = _build_filter(request.args)
+    checked_in_ids = [
+        d["registration"] for d in db["attendance"].find({}, {"registration": 1})
+    ]
+    flt = _build_filter(request.args, checked_in_ids=checked_in_ids)
 
     try:
         page = max(1, int(request.args.get("page", 1)))
@@ -281,35 +291,23 @@ def list_registrations():
     )
 
     reg_oids = [doc["_id"] for doc in items]
-    payments = list(
-        db["payment_records"].find(
-            {"registration": {"$in": reg_oids}},
-            {
-                "registration": 1,
-                "status": 1,
-                "screenshot": 1,
-                "verificationMethod": 1,
-                "reviewedByEmail": 1,
-                "reviewedAt": 1,
-                "rejectionReason": 1,
-            },
-        )
-    )
     attendances = list(
         db["attendance"].find(
             {"registration": {"$in": reg_oids}},
             {"registration": 1, "checkedInAt": 1, "checkedInByEmail": 1, "method": 1},
         )
     )
-
-    pay_by_reg = {str(p["registration"]): serialize_doc(p) for p in payments}
-    att_by_reg = {str(a["registration"]): serialize_doc(a) for a in attendances}
+    att_by_reg = {str(a["registration"]): a for a in attendances}
 
     enriched = []
     for doc in items:
+        att_doc = att_by_reg.get(str(doc["_id"]))
         sdoc = serialize_doc(doc)
-        sdoc["payment"] = pay_by_reg.get(sdoc["_id"])
-        sdoc["attendance"] = att_by_reg.get(sdoc["_id"])
+        sdoc["checkedIn"] = bool(att_doc or doc.get("checkedIn"))
+        checked_at = att_doc.get("checkedInAt") if att_doc else doc.get("checkedInAt")
+        sdoc["checkedInAt"] = iso_utc(checked_at) if checked_at else None
+        sdoc["attendance"] = serialize_doc(att_doc)
+        sdoc["registrationFee"] = 0
         enriched.append(sdoc)
 
     pages = max(1, math.ceil(total / limit))
@@ -330,92 +328,34 @@ def get_registration_detail(id_param: str):
     if not reg:
         return jsonify({"success": False, "message": "Registration not found."}), 404
 
-    payment = db["payment_records"].find_one({"registration": reg["_id"]})
     attendance = db["attendance"].find_one({"registration": reg["_id"]})
     emails = list(
         db["email_notifications"].find({"registration": reg["_id"]}).sort("createdAt", DESCENDING)
     )
-
-    sreg = _serialize_registration_with_verify(reg)
+    sreg = _serialize_registration_with_links(reg, attendance=attendance)
 
     return jsonify(
         {
             "success": True,
             "registration": sreg,
-            "payment": serialize_doc(payment),
             "attendance": serialize_doc(attendance),
             "emails": [serialize_doc(e) for e in emails],
         }
     )
 
 
-@admin_bp.get("/screenshots/<doc_id>")
+@admin_bp.patch("/registrations/<id_param>/status")
 @require_admin_auth
-def get_screenshot(doc_id: str):
-    oid = parse_object_id(doc_id)
-    if not oid:
-        return jsonify({"success": False, "message": "Invalid screenshot ID."}), 400
-
-    db = get_db()
-    doc = db["payment_screenshots"].find_one({"_id": oid})
-    if not doc:
-        return jsonify({"success": False, "message": "Screenshot not found."}), 404
-
-    resp = send_file(
-        io.BytesIO(bytes(doc["data"])),
-        mimetype=doc["mimeType"],
-        as_attachment=False,
-        download_name=f"{doc['registrationId']}-payment.png",
-    )
-    resp.headers["Cache-Control"] = "private, max-age=300"
-    return resp
-
-
-@admin_bp.patch("/registrations/<id_param>/payment")
-@require_admin_auth
-@require_roles("super_admin", "admin", "verifier")
-def update_payment_status(id_param: str):
+@require_roles("super_admin", "admin")
+def update_registration_status(id_param: str):
     body = request.get_json(silent=True) or {}
-    has_pay = "status" in body and body.get("status") is not None and str(body.get("status")).strip() != ""
-    has_reg = (
-        "registrationStatus" in body
-        and body.get("registrationStatus") is not None
-        and str(body.get("registrationStatus")).strip() != ""
-    )
-    status = str(body.get("status") or "").strip() if has_pay else ""
-    explicit_reg_status = str(body.get("registrationStatus") or "").strip() if has_reg else ""
-    rejection_reason = sanitize_text(body.get("rejectionReason", ""), 500)
-    notify_leader = bool(body.get("notifyLeader", True))
-
-    valid_pay = {"Verified", "Rejected", "Pending Verification"}
-    valid_reg = {"Confirmed", "Rejected", "Pending Payment Verification"}
-
-    if not has_pay and not has_reg:
+    new_status = str(body.get("registrationStatus") or "").strip()
+    if new_status not in {"Confirmed", "Cancelled"}:
         return (
             jsonify(
                 {
                     "success": False,
-                    "message": "Provide a payment status or registration status to update.",
-                }
-            ),
-            400,
-        )
-    if has_pay and status not in valid_pay:
-        return (
-            jsonify(
-                {
-                    "success": False,
-                    "message": "Payment status must be Verified, Rejected, or Pending Verification.",
-                }
-            ),
-            400,
-        )
-    if has_reg and explicit_reg_status not in valid_reg:
-        return (
-            jsonify(
-                {
-                    "success": False,
-                    "message": "Registration status must be Confirmed, Rejected, or Pending Payment Verification.",
+                    "message": "Registration status must be Confirmed or Cancelled.",
                 }
             ),
             400,
@@ -426,91 +366,21 @@ def update_payment_status(id_param: str):
     if not reg:
         return jsonify({"success": False, "message": "Registration not found."}), 404
 
-    now = utc_now()
-    new_pay_status = status if has_pay else reg.get("paymentStatus", "Pending Verification")
-    if has_reg:
-        new_reg_status = explicit_reg_status
-    else:
-        new_reg_status = (
-            "Confirmed"
-            if status == "Verified"
-            else "Rejected"
-            if status == "Rejected"
-            else "Pending Payment Verification"
-        )
-
-    reg_update_fields: dict = {"registrationStatus": new_reg_status, "updatedAt": now}
-    if has_pay:
-        reg_update_fields["paymentStatus"] = new_pay_status
-
     updated_reg = db["registrations"].find_one_and_update(
         {"_id": reg["_id"]},
-        {"$set": reg_update_fields},
+        {"$set": {"registrationStatus": new_status, "updatedAt": utc_now()}},
         return_document=ReturnDocument.AFTER,
     )
     if not updated_reg:
-        return (
-            jsonify(
-                {
-                    "success": False,
-                    "message": "Failed to update registration status in the database.",
-                }
-            ),
-            500,
-        )
+        return jsonify({"success": False, "message": "Failed to update registration status."}), 500
 
-    updated_payment = db["payment_records"].find_one({"registration": reg["_id"]})
-    if has_pay:
-        updated_payment = db["payment_records"].find_one_and_update(
-            {"registration": reg["_id"]},
-            {
-                "$set": {
-                    "registrationId": updated_reg["registrationId"],
-                    "transactionId": updated_reg.get("transactionId", ""),
-                    "status": new_pay_status,
-                    "verificationMethod": "manual_admin",
-                    "expectedAmount": updated_reg.get("registrationFee"),
-                    "verifiedAmount": updated_reg.get("registrationFee")
-                    if new_pay_status == "Verified"
-                    else None,
-                    "currency": updated_reg.get("currency", "INR"),
-                    "reviewedBy": parse_object_id(g.admin["id"]),
-                    "reviewedByEmail": g.admin["email"],
-                    "reviewedAt": now,
-                    "rejectionReason": rejection_reason if new_pay_status == "Rejected" else "",
-                    "updatedAt": now,
-                },
-                "$setOnInsert": {
-                    "registration": reg["_id"],
-                    "provider": "manual_upi",
-                    "providerResponseSummary": "Payment record initialized during admin status update.",
-                    "screenshot": {"storageProvider": "none", "url": ""},
-                    "createdAt": now,
-                },
-            },
-            upsert=True,
-            return_document=ReturnDocument.AFTER,
-        )
-
-    email_status = None
-    if notify_leader and has_pay and new_pay_status in {"Verified", "Rejected"}:
-        res = send_payment_status_update_email(db, updated_reg, new_pay_status, rejection_reason)
-        email_status = res["status"]
-
-    msg = (
-        f"Payment marked as {new_pay_status} and registration as {new_reg_status}."
-        if has_pay
-        else f"Registration status updated to {new_reg_status}."
-    )
+    attendance = db["attendance"].find_one({"registration": reg["_id"]})
     return jsonify(
         {
             "success": True,
-            "message": msg,
-            "paymentStatus": updated_reg["paymentStatus"],
+            "message": f"Registration status updated to {new_status}.",
             "registrationStatus": updated_reg["registrationStatus"],
-            "emailStatus": email_status,
-            "registration": _serialize_registration_with_verify(updated_reg),
-            "payment": serialize_doc(updated_payment),
+            "registration": _serialize_registration_with_links(updated_reg, attendance=attendance),
         }
     )
 
@@ -533,11 +403,16 @@ def resend_email(id_param: str):
         verify_url=verify_url,
         organizer_email_override=settings.get("organizerNotificationEmail")
         or env["organizer_notification_email"],
+        event_overrides={
+            "venue": settings.get("venue") or EVENT_CONSTANTS["VENUE"],
+            "eventDateLabel": settings.get("eventDateLabel") or EVENT_CONSTANTS["EVENT_DATE_LABEL"],
+            "eventTiming": settings.get("eventTiming") or EVENT_CONSTANTS["EVENT_TIMING"],
+        },
     )
     return jsonify(
         {
             "success": True,
-            "message": "Email notification resend completed.",
+            "message": "Entry pass email resend completed.",
             "result": {
                 "organizer": result["organizer"]["status"],
                 "leader": result["leader"]["status"],
@@ -553,7 +428,16 @@ def resend_email(id_param: str):
 def lookup_attendance():
     raw = str(request.args.get("identifier") or "").strip()
     if not raw:
-        return jsonify({"success": False, "message": "Provide a Registration ID or QR Code token."}), 400
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "code": "INVALID_QR",
+                    "message": "INVALID QR CODE",
+                }
+            ),
+            400,
+        )
 
     db = get_db()
     reg = _resolve_registration_by_identifier(db, raw)
@@ -562,8 +446,8 @@ def lookup_attendance():
             jsonify(
                 {
                     "success": False,
-                    "code": "NOT_FOUND",
-                    "message": "No matching registration found for this QR code or Registration ID.",
+                    "code": "INVALID_QR",
+                    "message": "INVALID QR CODE",
                 }
             ),
             404,
@@ -588,10 +472,10 @@ def check_in_attendance():
     body = request.get_json(silent=True) or {}
     raw = str(body.get("identifier") or "").strip()
     method = "qr_scan" if body.get("method") == "qr_scan" else "manual_admin"
-    notes = sanitize_text(body.get("notes", ""), 300)
+    notes = str(body.get("notes") or "").strip()[:300]
 
     if not raw:
-        return jsonify({"success": False, "message": "Provide a Registration ID or QR Token."}), 400
+        return jsonify({"success": False, "code": "INVALID_QR", "message": "INVALID QR CODE"}), 400
 
     db = get_db()
     reg = _resolve_registration_by_identifier(db, raw)
@@ -601,21 +485,21 @@ def check_in_attendance():
             jsonify(
                 {
                     "success": False,
-                    "code": "NOT_FOUND",
-                    "message": "No matching registration found for this QR code or Registration ID.",
+                    "code": "INVALID_QR",
+                    "message": "INVALID QR CODE",
                 }
             ),
             404,
         )
 
-    if reg.get("paymentStatus") == "Rejected" or reg.get("registrationStatus") == "Rejected":
+    if reg.get("registrationStatus") in {"Cancelled", "Rejected"}:
         summary = _build_attendance_summary(reg, None)
         return (
             jsonify(
                 {
                     "success": False,
-                    "code": "PAYMENT_REJECTED",
-                    "message": f"Cannot check in {reg['registrationId']}: payment or registration was rejected.",
+                    "code": "REGISTRATION_CANCELLED",
+                    "message": f"Cannot check in {reg['registrationId']}: registration is {reg.get('registrationStatus')}.",
                     "registration": summary,
                 }
             ),
@@ -623,14 +507,14 @@ def check_in_attendance():
         )
 
     existing = db["attendance"].find_one({"registration": reg["_id"]})
-    if existing:
+    if existing or reg.get("checkedIn"):
         summary = _build_attendance_summary(reg, existing)
         return (
             jsonify(
                 {
                     "success": False,
                     "code": "ALREADY_CHECKED_IN",
-                    "message": f"Duplicate check-in prevented: {reg['registrationId']} ({reg['teamName']}) already checked in.",
+                    "message": "ALREADY CHECKED IN",
                     "attendance": serialize_doc(existing),
                     "registration": summary,
                 }
@@ -664,7 +548,7 @@ def check_in_attendance():
                 {
                     "success": False,
                     "code": "ALREADY_CHECKED_IN",
-                    "message": f"Duplicate check-in prevented: {reg['registrationId']} ({reg['teamName']}) already checked in.",
+                    "message": "ALREADY CHECKED IN",
                     "attendance": serialize_doc(existing_after),
                     "registration": summary,
                 }
@@ -672,12 +556,20 @@ def check_in_attendance():
             409,
         )
 
+    # Mirror check-in state on registration document for fast queries & export
+    db["registrations"].update_one(
+        {"_id": reg["_id"]},
+        {"$set": {"checkedIn": True, "checkedInAt": now, "updatedAt": now}},
+    )
+    reg["checkedIn"] = True
+    reg["checkedInAt"] = now
+
     summary = _build_attendance_summary(reg, att_doc)
     return (
         jsonify(
             {
                 "success": True,
-                "message": f"Check-in successful for {reg['teamName']} ({reg['registrationId']})!",
+                "message": f"Check-in confirmed for {reg['teamName']} ({reg['registrationId']})!",
                 "attendance": serialize_doc(att_doc),
                 "registration": summary,
             }
@@ -690,8 +582,12 @@ def check_in_attendance():
 @require_admin_auth
 def export_csv():
     db = get_db()
-    flt = _build_filter(request.args)
+    checked_in_ids = [d["registration"] for d in db["attendance"].find({}, {"registration": 1})]
+    flt = _build_filter(request.args, checked_in_ids=checked_in_ids)
     items = list(db["registrations"].find(flt).sort("createdAt", DESCENDING))
+    att_by_reg = {
+        str(a["registration"]): a for a in db["attendance"].find({}, {"registration": 1, "checkedInAt": 1})
+    }
 
     headers = [
         "Registration ID",
@@ -710,12 +606,12 @@ def export_csv():
         "Second Member Mobile",
         "Second Member College ID",
         "Participants",
-        "Fee (INR)",
-        "Transaction ID",
-        "Payment Status",
+        "Registration Fee",
         "Registration Status",
+        "Check-In Status",
+        "Checked In At",
         "Organizer Email Status",
-        "Leader Email Status",
+        "Participant Email Status",
         "Registered At",
     ]
     lines = [",".join(escape_csv_cell(h) for h in headers)]
@@ -723,6 +619,9 @@ def export_csv():
         leader = r.get("teamLeader") or {}
         second = r.get("secondMember") or {}
         eds = r.get("emailDeliveryStatus") or {}
+        att = att_by_reg.get(str(r["_id"]))
+        is_ci = bool(att or r.get("checkedIn"))
+        ci_at = att.get("checkedInAt") if att else r.get("checkedInAt")
         row = [
             r.get("registrationId"),
             r.get("teamName"),
@@ -740,10 +639,10 @@ def export_csv():
             second.get("mobile", ""),
             second.get("collegeId", ""),
             r.get("participantCount"),
-            r.get("registrationFee"),
-            r.get("transactionId"),
-            r.get("paymentStatus"),
-            r.get("registrationStatus"),
+            "FREE",
+            r.get("registrationStatus") or "Confirmed",
+            "Checked In" if is_ci else "Not Checked In",
+            iso_utc(ci_at) if ci_at else "",
             (eds.get("organizer") or {}).get("status", ""),
             (eds.get("leader") or {}).get("status", ""),
             iso_utc(r.get("createdAt")) or "",
@@ -754,7 +653,7 @@ def export_csv():
     return Response(
         csv_body,
         mimetype="text/csv; charset=utf-8",
-        headers={"Content-Disposition": 'attachment; filename="MIC-STORM-2027-Registrations.csv"'},
+        headers={"Content-Disposition": 'attachment; filename="MIC-HACKSTORM-2027-Registrations.csv"'},
     )
 
 
@@ -762,8 +661,12 @@ def export_csv():
 @require_admin_auth
 def export_excel():
     db = get_db()
-    flt = _build_filter(request.args)
+    checked_in_ids = [d["registration"] for d in db["attendance"].find({}, {"registration": 1})]
+    flt = _build_filter(request.args, checked_in_ids=checked_in_ids)
     items = list(db["registrations"].find(flt).sort("createdAt", DESCENDING))
+    att_by_reg = {
+        str(a["registration"]): a for a in db["attendance"].find({}, {"registration": 1, "checkedInAt": 1})
+    }
 
     wb = Workbook()
     ws = wb.active
@@ -785,10 +688,11 @@ def export_excel():
         "Second Member Email",
         "Second Member Mobile",
         "Participants",
-        "Fee (INR)",
-        "Transaction ID",
-        "Payment Status",
+        "Fee",
         "Reg Status",
+        "Check-In Status",
+        "Checked In At",
+        "Email Status",
         "Registered At",
     ]
     ws.append(headers)
@@ -802,6 +706,10 @@ def export_excel():
     for r in items:
         leader = r.get("teamLeader") or {}
         second = r.get("secondMember") or {}
+        eds = r.get("emailDeliveryStatus") or {}
+        att = att_by_reg.get(str(r["_id"]))
+        is_ci = bool(att or r.get("checkedIn"))
+        ci_at = att.get("checkedInAt") if att else r.get("checkedInAt")
         ws.append(
             [
                 r.get("registrationId", ""),
@@ -819,15 +727,16 @@ def export_excel():
                 second.get("email", ""),
                 second.get("mobile", ""),
                 r.get("participantCount", ""),
-                r.get("registrationFee", ""),
-                r.get("transactionId", ""),
-                r.get("paymentStatus", ""),
-                r.get("registrationStatus", ""),
+                "FREE",
+                r.get("registrationStatus") or "Confirmed",
+                "Checked In" if is_ci else "Not Checked In",
+                _format_ist_str(ci_at) if ci_at else "",
+                (eds.get("leader") or {}).get("status", "Pending"),
                 _format_ist_str(r.get("createdAt")),
             ]
         )
 
-    widths = [20, 22, 22, 28, 15, 16, 12, 22, 26, 16, 18, 22, 26, 16, 12, 12, 24, 20, 24, 22]
+    widths = [20, 22, 22, 30, 15, 16, 12, 22, 26, 16, 18, 22, 26, 16, 12, 10, 14, 16, 22, 14, 22]
     for i, w in enumerate(widths, start=1):
         ws.column_dimensions[ws.cell(row=1, column=i).column_letter].width = w
 
@@ -838,7 +747,7 @@ def export_excel():
         buf,
         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         as_attachment=True,
-        download_name="MIC-STORM-2027-Registrations.xlsx",
+        download_name="MIC-HACKSTORM-2027-Registrations.xlsx",
     )
 
 
@@ -850,10 +759,6 @@ def get_settings():
     if not settings:
         env = get_env()
         settings = {
-            "upiId": env["default_upi_id"],
-            "upiPayeeName": env["default_upi_payee_name"],
-            "upiInstructions": DEFAULT_UPI_INSTRUCTIONS,
-            "paymentQrDataUrl": "",
             "registrationDeadlineIso": EVENT_CONSTANTS["REGISTRATION_DEADLINE_ISO"],
             "registrationDeadlineLabel": EVENT_CONSTANTS["REGISTRATION_DEADLINE_LABEL"],
             "eventDateLabel": EVENT_CONSTANTS["EVENT_DATE_LABEL"],
@@ -861,7 +766,6 @@ def get_settings():
             "venue": EVENT_CONSTANTS["VENUE"],
             "organizerNotificationEmail": env["organizer_notification_email"],
             "registrationsOpen": True,
-            "paymentProvider": env["payment_verification_provider"],
         }
     return jsonify({"success": True, "settings": serialize_doc(settings)})
 
