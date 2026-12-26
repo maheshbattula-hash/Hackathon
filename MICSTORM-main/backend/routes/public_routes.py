@@ -7,7 +7,12 @@ from datetime import timedelta
 from flask import Blueprint, jsonify, request, send_file
 from pymongo.errors import DuplicateKeyError
 
-from backend.config.database import DatabaseError, get_db, get_db_status
+from backend.config.database import (
+    DatabaseError,
+    drop_legacy_transaction_id_index,
+    get_db,
+    get_db_status,
+)
 from backend.config.settings import EVENT_CONSTANTS, get_env
 from backend.models.collections import iso_utc, utc_now
 from backend.services.email_service import send_registration_emails
@@ -248,17 +253,48 @@ def create_registration():
     try:
         res = db["registrations"].insert_one(reg_doc)
         reg_doc["_id"] = res.inserted_id
-    except DuplicateKeyError:
-        return (
-            jsonify(
-                {
-                    "success": False,
-                    "code": "DUPLICATE_RECORD",
-                    "message": "A duplicate registration record was detected. Please try again.",
-                }
-            ),
-            409,
-        )
+    except DuplicateKeyError as dup_err:
+        err_text = str(dup_err)
+        logger.warning("DuplicateKeyError on registration insert: %s", err_text)
+        retried = False
+
+        if "transactionId" in err_text:
+            try:
+                dropped = drop_legacy_transaction_id_index(db)
+                if dropped:
+                    reg_doc.pop("_id", None)
+                    res = db["registrations"].insert_one(reg_doc)
+                    reg_doc["_id"] = res.inserted_id
+                    retried = True
+            except Exception as retry_err:
+                logger.warning("Retry after dropping legacy transactionId index failed: %s", retry_err)
+        elif "registrationId" in err_text or "qrTokenHash" in err_text:
+            try:
+                registration_id = generate_registration_id(db)
+                qr_bundle = create_registration_qr(registration_id, base_url)
+                qr_png_bytes = render_qr_png_bytes(qr_bundle["verifyUrl"], box_size=12)
+                reg_doc.pop("_id", None)
+                reg_doc["registrationId"] = registration_id
+                reg_doc["qrTokenHash"] = qr_bundle["tokenHash"]
+                reg_doc["qrTokenPreview"] = qr_bundle["token"]
+                reg_doc["qrCodeDataUrl"] = qr_bundle["qrCodeDataUrl"]
+                res = db["registrations"].insert_one(reg_doc)
+                reg_doc["_id"] = res.inserted_id
+                retried = True
+            except Exception as retry_err:
+                logger.warning("Retry after regenerating registration ID/QR failed: %s", retry_err)
+
+        if not retried:
+            return (
+                jsonify(
+                    {
+                        "success": False,
+                        "code": "DUPLICATE_RECORD",
+                        "message": "A duplicate registration record was detected. Please try again.",
+                    }
+                ),
+                409,
+            )
 
     event_overrides = {
         "venue": settings.get("venue") or EVENT_CONSTANTS["VENUE"],

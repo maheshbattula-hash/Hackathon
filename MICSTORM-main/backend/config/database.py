@@ -61,6 +61,19 @@ def _create_index_if_missing(coll, keys: list[tuple[str, int]], unique: bool = F
     coll.create_index(keys, unique=unique)
 
 
+def drop_legacy_transaction_id_index(db: Database) -> list[str]:
+    """Safely drop any legacy unique index on registrations.transactionId without deleting documents."""
+    dropped: list[str] = []
+    reg_coll = db["registrations"]
+    for idx_name, info in list(reg_coll.index_information().items()):
+        keys = [tuple(item) for item in info.get("key", [])]
+        if info.get("unique") and any(field == "transactionId" for field, _ in keys):
+            reg_coll.drop_index(idx_name)
+            dropped.append(idx_name)
+            logger.info("Dropped legacy unique index '%s' on registrations.transactionId.", idx_name)
+    return dropped
+
+
 def _ensure_indexes(db: Database) -> None:
     """Create all unique & lookup indexes idempotently without deleting any existing records."""
     reg_coll = db["registrations"]
@@ -68,10 +81,7 @@ def _ensure_indexes(db: Database) -> None:
     # Safely drop legacy unique index on transactionId so free registrations never collide
     # (does NOT remove or modify any existing registration documents).
     try:
-        for idx_name, info in list(reg_coll.index_information().items()):
-            if list(info.get("key", [])) == [("transactionId", ASCENDING)] and info.get("unique"):
-                reg_coll.drop_index(idx_name)
-                logger.info("Dropped legacy unique index '%s' on registrations.transactionId.", idx_name)
+        drop_legacy_transaction_id_index(db)
     except PyMongoError as drop_err:
         logger.warning("Could not drop legacy transactionId unique index: %s", drop_err)
 
